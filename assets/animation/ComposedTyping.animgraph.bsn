@@ -1,0 +1,60 @@
+jackdaw_animation_runtime::graph::AnimationGraphDef {
+    entry: "Typing",
+    parameters: [
+        jackdaw_animation_runtime::graph::AnimationParameterDef { name: "walk", default: 0.5 },
+        jackdaw_animation_runtime::graph::AnimationParameterDef { name: "dance", default: 0.5 },
+        jackdaw_animation_runtime::graph::AnimationParameterDef { name: "upper_weight", default: 0.65 },
+        jackdaw_animation_runtime::graph::AnimationParameterDef { name: "head_weight", default: 0.35 },
+    ],
+    states: [
+        jackdaw_animation_runtime::graph::AnimationGraphState { name: "Typing", motion: jackdaw_animation_runtime::graph::AnimationMotion::PoseGraph("Layers") },
+        jackdaw_animation_runtime::graph::AnimationGraphState { name: "Move", motion: jackdaw_animation_runtime::graph::AnimationMotion::PoseGraph("Movement") },
+    ],
+    pose_graphs: [
+        jackdaw_animation_runtime::graph::pose::PoseGraph {
+            version: 1, name: "Movement",
+            nodes: [
+                jackdaw_animation_runtime::graph::pose::PoseNode { id: 1, position: glam::Vec2 { x: 0.0, y: 0.0 }, kind: jackdaw_animation_runtime::graph::pose::PoseNodeKind::Clip(jackdaw_animation_runtime::graph::AnimationClipRef { source: "jan/jan.gltf", clip: "idle" }) },
+                jackdaw_animation_runtime::graph::pose::PoseNode { id: 2, position: glam::Vec2 { x: 0.0, y: 100.0 }, kind: jackdaw_animation_runtime::graph::pose::PoseNodeKind::Clip(jackdaw_animation_runtime::graph::AnimationClipRef { source: "jan/jan.gltf", clip: "walk" }) },
+                jackdaw_animation_runtime::graph::pose::PoseNode { id: 3, position: glam::Vec2 { x: 0.0, y: 200.0 }, kind: jackdaw_animation_runtime::graph::pose::PoseNodeKind::Clip(jackdaw_animation_runtime::graph::AnimationClipRef { source: "jan/jan.gltf", clip: "dance" }) },
+                jackdaw_animation_runtime::graph::pose::PoseNode { id: 4, position: glam::Vec2 { x: 0.0, y: 300.0 }, kind: jackdaw_animation_runtime::graph::pose::PoseNodeKind::Clip(jackdaw_animation_runtime::graph::AnimationClipRef { source: "jan/jan.gltf", clip: "run" }) },
+                jackdaw_animation_runtime::graph::pose::PoseNode { id: 5, position: glam::Vec2 { x: 0.0, y: 400.0 }, kind: jackdaw_animation_runtime::graph::pose::PoseNodeKind::Clip(jackdaw_animation_runtime::graph::AnimationClipRef { source: "jan/jan.gltf", clip: "typing" }) },
+                jackdaw_animation_runtime::graph::pose::PoseNode { id: 6, position: glam::Vec2 { x: 0.0, y: 500.0 }, kind: jackdaw_animation_runtime::graph::pose::PoseNodeKind::Float("walk") },
+                jackdaw_animation_runtime::graph::pose::PoseNode { id: 7, position: glam::Vec2 { x: 0.0, y: 600.0 }, kind: jackdaw_animation_runtime::graph::pose::PoseNodeKind::Float("dance") },
+                jackdaw_animation_runtime::graph::pose::PoseNode { id: 8, position: glam::Vec2 { x: 260.0, y: 120.0 }, kind: jackdaw_animation_runtime::graph::pose::PoseNodeKind::Blend2d([jackdaw_animation_runtime::graph::pose::PoseSample { port: "a", position: glam::Vec2 { x: 0.0, y: 0.0 } }, jackdaw_animation_runtime::graph::pose::PoseSample { port: "b", position: glam::Vec2 { x: 1.0, y: 0.0 } }, jackdaw_animation_runtime::graph::pose::PoseSample { port: "c", position: glam::Vec2 { x: 0.0, y: 1.0 } }, jackdaw_animation_runtime::graph::pose::PoseSample { port: "d", position: glam::Vec2 { x: 1.0, y: 1.25 } }, jackdaw_animation_runtime::graph::pose::PoseSample { port: "e", position: glam::Vec2 { x: 0.5, y: 0.5 } }]) },
+                jackdaw_animation_runtime::graph::pose::PoseNode { id: 9, position: glam::Vec2 { x: 530.0, y: 120.0 }, kind: jackdaw_animation_runtime::graph::pose::PoseNodeKind::Output },
+            ],
+            links: [
+                jackdaw_animation_runtime::graph::pose::PoseLink { from: 1, to: 8, port: "a" },
+                jackdaw_animation_runtime::graph::pose::PoseLink { from: 2, to: 8, port: "b" },
+                jackdaw_animation_runtime::graph::pose::PoseLink { from: 3, to: 8, port: "c" },
+                jackdaw_animation_runtime::graph::pose::PoseLink { from: 4, to: 8, port: "d" },
+                jackdaw_animation_runtime::graph::pose::PoseLink { from: 5, to: 8, port: "e" },
+                jackdaw_animation_runtime::graph::pose::PoseLink { from: 6, to: 8, port: "x" },
+                jackdaw_animation_runtime::graph::pose::PoseLink { from: 7, to: 8, port: "y" },
+                jackdaw_animation_runtime::graph::pose::PoseLink { from: 8, to: 9, port: "pose" },
+            ],
+        },
+        jackdaw_animation_runtime::graph::pose::PoseGraph {
+            version: 1, name: "Layers",
+            nodes: [
+                jackdaw_animation_runtime::graph::pose::PoseNode { id: 1, position: glam::Vec2 { x: 0.0, y: 0.0 }, kind: jackdaw_animation_runtime::graph::pose::PoseNodeKind::Subgraph("Movement") },
+                jackdaw_animation_runtime::graph::pose::PoseNode { id: 2, position: glam::Vec2 { x: 0.0, y: 140.0 }, kind: jackdaw_animation_runtime::graph::pose::PoseNodeKind::Clip(jackdaw_animation_runtime::graph::AnimationClipRef { source: "jan/jan.gltf", clip: "typing" }) },
+                jackdaw_animation_runtime::graph::pose::PoseNode { id: 3, position: glam::Vec2 { x: 0.0, y: 270.0 }, kind: jackdaw_animation_runtime::graph::pose::PoseNodeKind::Float("upper_weight") },
+                jackdaw_animation_runtime::graph::pose::PoseNode { id: 4, position: glam::Vec2 { x: 240.0, y: 0.0 }, kind: jackdaw_animation_runtime::graph::pose::PoseNodeKind::Override { subtree: "mixamorig:Hips/mixamorig:Spine" } },
+                jackdaw_animation_runtime::graph::pose::PoseNode { id: 5, position: glam::Vec2 { x: 260.0, y: 260.0 }, kind: jackdaw_animation_runtime::graph::pose::PoseNodeKind::Float("head_weight") },
+                jackdaw_animation_runtime::graph::pose::PoseNode { id: 6, position: glam::Vec2 { x: 510.0, y: 80.0 }, kind: jackdaw_animation_runtime::graph::pose::PoseNodeKind::Override { subtree: "mixamorig:Hips/mixamorig:Spine/mixamorig:Spine1/mixamorig:Spine2/mixamorig:Neck" } },
+                jackdaw_animation_runtime::graph::pose::PoseNode { id: 7, position: glam::Vec2 { x: 770.0, y: 80.0 }, kind: jackdaw_animation_runtime::graph::pose::PoseNodeKind::Output },
+            ],
+            links: [
+                jackdaw_animation_runtime::graph::pose::PoseLink { from: 1, to: 4, port: "base" },
+                jackdaw_animation_runtime::graph::pose::PoseLink { from: 2, to: 4, port: "overlay" },
+                jackdaw_animation_runtime::graph::pose::PoseLink { from: 3, to: 4, port: "weight" },
+                jackdaw_animation_runtime::graph::pose::PoseLink { from: 4, to: 6, port: "base" },
+                jackdaw_animation_runtime::graph::pose::PoseLink { from: 2, to: 6, port: "overlay" },
+                jackdaw_animation_runtime::graph::pose::PoseLink { from: 5, to: 6, port: "weight" },
+                jackdaw_animation_runtime::graph::pose::PoseLink { from: 6, to: 7, port: "pose" },
+            ],
+        },
+    ],
+}

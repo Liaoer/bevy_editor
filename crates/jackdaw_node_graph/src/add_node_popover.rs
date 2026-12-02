@@ -315,13 +315,16 @@ pub fn on_entry_click(
     event.propagate(false);
 
     commands.queue(move |world: &mut World| {
-        let cmd = Box::new(AddGraphNodeCmd::new(graph, node_type, position));
-        let mut history = world
-            .remove_resource::<CommandHistory>()
-            .unwrap_or_default();
-        history.execute(cmd, world);
-        world.insert_resource(history);
-
+        if let Some(&crate::GraphEditDelegate(edit)) = world.get(graph) {
+            edit(world, graph, crate::CanvasEdit::Add(node_type, position));
+        } else {
+            let cmd = Box::new(AddGraphNodeCmd::new(graph, node_type, position));
+            let mut history = world
+                .remove_resource::<CommandHistory>()
+                .unwrap_or_default();
+            history.execute(cmd, world);
+            world.insert_resource(history);
+        }
         // Close the popover + backdrop.
         if let Ok(ec) = world.get_entity_mut(popover_entity) {
             ec.despawn();
@@ -357,6 +360,7 @@ pub fn on_canvas_right_click(
     viewports: Query<(&GraphCanvasViewport, &ComputedNode, &UiGlobalTransform)>,
     canvas_worlds: Query<(&GraphCanvasWorld, &UiGlobalTransform)>,
     registry: Res<NodeTypeRegistry>,
+    palettes: Query<&crate::NodePalette>,
     existing: Query<Entity, With<AddNodePopover>>,
     existing_backdrops: Query<Entity, With<AddNodeBackdrop>>,
     mut commands: Commands,
@@ -375,7 +379,10 @@ pub fn on_canvas_right_click(
 
     spawn_popover(
         &mut commands,
-        &registry,
+        palettes
+            .get(viewport.graph)
+            .map(|p| &p.0)
+            .unwrap_or(&registry),
         &existing,
         &existing_backdrops,
         viewport.graph,
@@ -393,6 +400,7 @@ pub fn handle_tab_quick_add(
     viewports: Query<&GraphCanvasViewport>,
     canvas_worlds: Query<(&GraphCanvasWorld, &UiGlobalTransform)>,
     registry: Res<NodeTypeRegistry>,
+    palettes: Query<&crate::NodePalette>,
     existing: Query<Entity, With<AddNodePopover>>,
     existing_backdrops: Query<Entity, With<AddNodeBackdrop>>,
     capture: Option<Res<jackdaw_commands::KeymapCapture>>,
@@ -433,7 +441,7 @@ pub fn handle_tab_quick_add(
     let spawn_pos = cursor_to_canvas_space(cursor, graph, &canvas_worlds);
     spawn_popover(
         &mut commands,
-        &registry,
+        palettes.get(graph).map(|p| &p.0).unwrap_or(&registry),
         &existing,
         &existing_backdrops,
         graph,

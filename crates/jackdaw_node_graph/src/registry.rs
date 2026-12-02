@@ -91,3 +91,7 @@ impl NodeTypeRegistry {
         out
     }
 }
+
+/// Palette restricted to the graph entity carrying it.
+#[derive(Component)]
+pub struct NodePalette(pub NodeTypeRegistry);

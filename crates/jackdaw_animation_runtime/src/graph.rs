@@ -7,6 +7,18 @@
 //! what the game writes, and [`AnimationGraphPlayback`] is what the game and
 //! the editor read back.
 
+pub(crate) mod foot_lock;
+pub use foot_lock::FootLock;
+mod gait;
+pub(crate) mod overlay;
+pub mod pose;
+pub mod pose_extension;
+pub(crate) mod pose_runtime;
+pub(crate) mod scene_reload;
+mod triangle;
+pub use gait::{GaitContacts, GaitFoot, GaitFootstep};
+pub use triangle::{BlendPoint2d, BlendSpace2d, BlendTriangle};
+
 use std::{
     any::TypeId,
     collections::{HashMap, HashSet},
@@ -43,6 +55,9 @@ const WEIGHT_EPSILON: f32 = 1.0e-4;
 #[derive(Reflect, Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
 #[reflect(Default)]
 pub struct AnimationGraphDef {
+    #[serde(default)]
+    /// Pose graphs shared by the states of this asset.
+    pub pose_graphs: Vec<pose::PoseGraph>,
     /// Every parameter the game may write on this graph.
     pub parameters: Vec<AnimationParameterDef>,
     /// Every state the graph can be in.
@@ -93,6 +108,12 @@ pub struct AnimationClipRef {
 #[derive(Reflect, Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[reflect(Default)]
 pub struct AnimationGraphState {
+    /// Optional upper-body override on a one- or two-dimensional base blend.
+    #[serde(default)]
+    pub blend_overlay: Option<BlendOverlay>,
+    /// Optional named toe chains to plant briefly at gait contacts.
+    #[serde(default)]
+    pub foot_lock: Option<FootLock>,
     /// What a transition and [`AnimationGraphPlayback`] name this state.
     pub name: String,
     /// The pose this state produces.
@@ -107,9 +128,42 @@ pub struct AnimationGraphState {
     pub position: Vec2,
 }
 
+/// One override of a blend state, controlled independently of its axes.
+#[derive(Reflect, Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+#[reflect(Default)]
+pub struct BlendOverlay {
+    /// Upper-body clip sampled on its own clock.
+    pub clip: AnimationClipRef,
+    /// Bone path relative to the bound player.
+    pub subtree: String,
+    /// Name of the independent float weight.
+    pub weight_parameter: String,
+}
+
+impl AnimationGraphState {
+    /// Overlay clip, subtree and weight for the authored base motion.
+    pub fn overlay_settings(&self) -> Option<(&AnimationClipRef, &str, &str)> {
+        match &self.motion {
+            AnimationMotion::SubtreeOverride {
+                overlay,
+                subtree,
+                weight_parameter,
+                ..
+            } => Some((overlay, subtree, weight_parameter)),
+            AnimationMotion::Blend1d { .. } | AnimationMotion::Blend2d { .. } => self
+                .blend_overlay
+                .as_ref()
+                .map(|l| (&l.clip, l.subtree.as_str(), l.weight_parameter.as_str())),
+            _ => None,
+        }
+    }
+}
+
 impl Default for AnimationGraphState {
     fn default() -> Self {
         Self {
+            foot_lock: None,
+            blend_overlay: None,
             name: String::new(),
             motion: AnimationMotion::default(),
             looped: true,
@@ -123,6 +177,8 @@ impl Default for AnimationGraphState {
 #[derive(Reflect, Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[reflect(Default)]
 pub enum AnimationMotion {
+    /// Entry in the asset-local pose graph library.
+    PoseGraph(String),
     /// A single clip.
     Clip(AnimationClipRef),
     /// Clips laid out along one float parameter, mixed between the two the
@@ -133,6 +189,41 @@ pub enum AnimationMotion {
         /// The clips and the parameter values they play alone at.
         points: Vec<AnimationBlendPoint>,
     },
+    /// Clip samples on a triangulated plane driven by two float parameters.
+    Blend2d {
+        /// Horizontal parameter, in the author's coordinate units.
+        x_parameter: String,
+        /// Vertical parameter, independent of the horizontal one.
+        y_parameter: String,
+        /// At least three non-collinear vertices, in stable authoring order.
+        points: Vec<BlendPoint2d>,
+    },
+    /// A base clip plus a weighted override of one skeletal subtree.
+    SubtreeOverride {
+        /// Full-body base motion; owns the playhead, exit time and markers.
+        base: AnimationClipRef,
+        /// Local transform channels to override under the chosen root.
+        overlay: AnimationClipRef,
+        /// Slash-separated named path relative to the player's skeleton root.
+        subtree: String,
+        /// Per-rig float, clamped to zero through one.
+        weight_parameter: String,
+    },
+}
+
+impl AnimationMotion {
+    /// Whether this motion uses a float parameter to select its base pose.
+    pub fn uses_blend_axis(&self, name: &str) -> bool {
+        match self {
+            Self::Blend1d { parameter, .. } => parameter == name,
+            Self::Blend2d {
+                x_parameter,
+                y_parameter,
+                ..
+            } => x_parameter == name || y_parameter == name,
+            _ => false,
+        }
+    }
 }
 
 impl Default for AnimationMotion {
@@ -145,6 +236,14 @@ impl Default for AnimationMotion {
 #[derive(Reflect, Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
 #[reflect(Default)]
 pub struct AnimationBlendPoint {
+    /// Ground distance travelled per full stride in metres. Positive values on
+    /// participating gait clips interpret the blend parameter as metres/second.
+    /// Zero keeps the authored time-based cadence.
+    #[serde(default)]
+    pub stride_metres: f32,
+    /// Alternating foot contacts as fractions of a looping clip.
+    #[serde(default)]
+    pub contacts: Option<GaitContacts>,
     /// Parameter value at which this clip carries the whole state.
     pub threshold: f32,
     /// The clip played there.
@@ -351,6 +450,8 @@ pub struct AnimationGraphTransition {
 /// One clip of a compiled state, and where it sits on the state's blend.
 #[derive(Debug)]
 struct BoundClip {
+    stride_metres: f32,
+    contacts: Option<GaitContacts>,
     /// The clip's leaf in the Bevy graph.
     node: AnimationNodeIndex,
     /// Parameter value at which this clip carries the whole state.
@@ -363,9 +464,30 @@ struct BoundClip {
     clip: String,
 }
 
+#[derive(Debug)]
+struct BoundPlane {
+    y: String,
+    space: BlendSpace2d,
+    weights: Vec<f32>,
+}
+impl BoundPlane {
+    fn new(y: &str, points: &[BlendPoint2d]) -> Result<Self, &'static str> {
+        Ok(Self {
+            y: y.to_owned(),
+            space: BlendSpace2d::from_points(points)?,
+            weights: vec![0.0; points.len()],
+        })
+    }
+}
+
 /// One compiled state of a graph.
 #[derive(Debug)]
 struct BoundState {
+    program: Option<pose_runtime::Program>,
+    overlay: Option<overlay::BoundOverlay>,
+    plane: Option<BoundPlane>,
+    legs: [Option<foot_lock::Leg>; 2],
+    gait_phase: Option<f64>,
     /// The node a transition plays: the clip's leaf, or the blend above them.
     node: AnimationNodeIndex,
     /// Whether `node` is a blend, whose weight lives in the graph asset rather
@@ -388,6 +510,12 @@ struct BoundState {
 /// reflected nor written to a document.
 #[derive(Component, Debug)]
 pub struct AnimationGraphBound {
+    overlay_diagnostics: HashMap<String, String>,
+    // Retained only across a broken layer and its repair. Other authored
+    // edits still go through a full compilation with the new definition.
+    repair_definition: Option<Box<AnimationGraphDef>>,
+    pose_definition: Option<Box<AnimationGraphDef>>,
+    plant: Option<foot_lock::Plant>,
     /// The skeleton root, which carries the [`AnimationPlayer`].
     pub player: Entity,
     /// The Bevy graph the states were compiled into.
@@ -401,6 +529,84 @@ pub struct AnimationGraphBound {
 }
 
 impl AnimationGraphBound {
+    fn is_subtree_repair(&self, def: &AnimationGraphDef) -> bool {
+        let Some(before) = self.repair_definition.as_deref() else {
+            return false;
+        };
+        if before == def {
+            return true;
+        }
+        let mut repaired = before.clone();
+        for (state, new_state) in repaired.states.iter_mut().zip(&def.states) {
+            // First save materializes the editor's automatic node placement.
+            // It does not change the playback graph.
+            state.position = new_state.position;
+            if !self.overlay_diagnostics.contains_key(&state.name) {
+                continue;
+            }
+            if matches!(state.motion, AnimationMotion::PoseGraph(_)) {
+                continue;
+            }
+            let Some((_, path, _)) = new_state.overlay_settings() else {
+                return false;
+            };
+            if let AnimationMotion::SubtreeOverride { subtree, .. } = &mut state.motion {
+                *subtree = path.to_owned();
+            } else if let Some(layer) = &mut state.blend_overlay {
+                layer.subtree = path.to_owned();
+            }
+        }
+        let broken: HashSet<&str> = before
+            .states
+            .iter()
+            .filter_map(|s| {
+                let b = self.states.get(*self.by_name.get(&s.name)?)?;
+                if let Some(program) = &b.program {
+                    return Some(program.missing_masks().collect::<Vec<_>>());
+                }
+                if b.overlay.as_ref().is_some_and(|l| !l.available)
+                    && let AnimationMotion::PoseGraph(name) = &s.motion
+                {
+                    return Some(
+                        before
+                            .pose_graphs
+                            .iter()
+                            .find(|g| g.name == *name)?
+                            .nodes
+                            .iter()
+                            .filter_map(|n| match &n.kind {
+                                pose::PoseNodeKind::Override { subtree } => Some(subtree.as_str()),
+                                _ => None,
+                            })
+                            .collect(),
+                    );
+                }
+                None
+            })
+            .flatten()
+            .collect();
+        for (g, new) in repaired.pose_graphs.iter_mut().zip(&def.pose_graphs) {
+            for (n, m) in g.nodes.iter_mut().zip(&new.nodes) {
+                if let (
+                    pose::PoseNodeKind::Override { subtree },
+                    pose::PoseNodeKind::Override {
+                        subtree: replacement,
+                    },
+                ) = (&mut n.kind, &m.kind)
+                    && broken.contains(subtree.as_str())
+                {
+                    *subtree = replacement.clone();
+                }
+            }
+        }
+        repaired.same_playback_as(def)
+    }
+
+    /// Why the current rig is playing the base without its authored overlay.
+    pub fn overlay_diagnostic(&self, state: &str) -> Option<&str> {
+        self.overlay_diagnostics.get(state).map(String::as_str)
+    }
+
     /// The source, name and player node of the clip a state leads with, which
     /// for a blend is whichever of its clips currently carries the most weight.
     pub(crate) fn leading_clip_of(
@@ -411,6 +617,68 @@ impl AnimationGraphBound {
         let bound = self.states.get(*self.by_name.get(state)?)?;
         let clip = leading_clip(player, bound)?;
         Some((clip.source.as_str(), clip.clip.as_str(), clip.node))
+    }
+
+    /// Applied subtree override weight, when this state is playing a layer.
+    pub fn overlay_weight(&self, player: &AnimationPlayer, name: &str) -> Option<f32> {
+        let state = self.states.get(*self.by_name.get(name)?)?;
+        let layer = state.overlay.as_ref()?;
+        if !layer.available {
+            return None;
+        }
+        player.animation(layer.overlay).map(ActiveAnimation::weight)
+    }
+
+    /// Weights of one authored blend node in the active state.
+    pub fn pose_weights(
+        &self,
+        player: &AnimationPlayer,
+        state: &str,
+        graph: &str,
+        id: u32,
+    ) -> Option<Vec<f32>> {
+        let bound = self.states.get(*self.by_name.get(state)?)?;
+        match &bound.program {
+            Some(program) => program.weights(graph, id),
+            None => self.sample_weights_2d(player, state),
+        }
+    }
+    /// Applied weight of one authored override node.
+    pub fn pose_overlay_weight(
+        &self,
+        player: &AnimationPlayer,
+        state: &str,
+        graph: &str,
+        id: u32,
+    ) -> Option<f32> {
+        let bound = self.states.get(*self.by_name.get(state)?)?;
+        match &bound.program {
+            Some(program) => program.applied(graph, id),
+            None => self.overlay_weight(player, state),
+        }
+    }
+
+    /// Live leaf weights for all vertices of a two-dimensional blend.
+    pub fn sample_weights_2d(&self, player: &AnimationPlayer, state: &str) -> Option<Vec<f32>> {
+        let state = self.states.get(*self.by_name.get(state)?)?;
+        state.plane.as_ref()?;
+        Some(
+            state
+                .clips
+                .iter()
+                .map(|clip| clip_weight(player, clip))
+                .collect(),
+        )
+    }
+
+    /// Live weights for an exactly three-point state.
+    pub fn triangle_weights(&self, player: &AnimationPlayer, state: &str) -> Option<[f32; 3]> {
+        let state = self.states.get(*self.by_name.get(state)?)?;
+        state.plane.as_ref()?;
+        let [a, b, c] = state.clips.as_slice() else {
+            return None;
+        };
+        Some([a, b, c].map(|clip| clip_weight(player, clip)))
     }
 
     /// The node a state plays, when the state compiled.
@@ -526,8 +794,11 @@ pub fn parse_animation_graph(
                         None,
                     )
                     .ok_or(AnimationGraphLoadError::Fields)?;
-                    return AnimationGraphDef::from_reflect(&*value)
-                        .ok_or(AnimationGraphLoadError::Fields);
+                    let def = AnimationGraphDef::from_reflect(&*value)
+                        .ok_or(AnimationGraphLoadError::Fields)?;
+                    def.validate_pose_graphs()
+                        .map_err(AnimationGraphLoadError::Parse)?;
+                    return Ok(def);
                 }
                 _ => {}
             }
@@ -574,6 +845,7 @@ impl AnimationSet {
             })
             .collect();
         AnimationGraphDef {
+            pose_graphs: Vec::new(),
             parameters: Vec::new(),
             states,
             transitions,
@@ -587,13 +859,22 @@ impl AnimationSet {
 /// [`crate::AnimationRuntimePlugin`] calls this; call it directly only to
 /// author graphs in an app that never plays them.
 pub fn register_animation_graph_types(app: &mut App) {
-    app.register_type::<AnimationGraphDef>()
+    app.register_type::<pose::PoseGraph>()
+        .register_type::<pose::PoseNode>()
+        .register_type::<pose::PoseNodeKind>()
+        .register_type::<pose::PoseSample>()
+        .register_type::<pose::PoseLink>()
+        .register_type::<AnimationGraphDef>()
         .register_type::<AnimationParameterDef>()
         .register_type::<AnimationParameterKind>()
         .register_type::<AnimationClipRef>()
         .register_type::<AnimationGraphState>()
+        .register_type::<FootLock>()
+        .register_type::<BlendOverlay>()
         .register_type::<AnimationMotion>()
         .register_type::<AnimationBlendPoint>()
+        .register_type::<BlendPoint2d>()
+        .register_type::<GaitContacts>()
         .register_type::<AnimationTransitionDef>()
         .register_type::<AnimationCondition>()
         .register_type::<AnimationConditionOp>()
@@ -608,6 +889,10 @@ pub fn register_animation_graph_types(app: &mut App) {
 #[derive(Component)]
 pub(crate) struct AnimationGraphUnread;
 
+/// Recompile derived clips while the previous graph continues to play.
+#[derive(Component)]
+pub(crate) struct RefreshGraphClips;
+
 /// Compiles every graph whose asset, clips and skeleton have all arrived.
 ///
 /// Retried each frame rather than run on insertion, because the asset and the
@@ -617,9 +902,12 @@ pub(crate) fn bind_animation_graphs(
     asset_server: Res<AssetServer>,
     assets: Res<Assets<AnimationGraphAsset>>,
     gltfs: Res<Assets<Gltf>>,
-    clips: Res<Assets<AnimationClip>>,
+    mut clips: ResMut<Assets<AnimationClip>>,
+    rig_targets: overlay::RigTargets,
     mut graphs: ResMut<Assets<AnimationGraph>>,
-    unbound: Query<
+    mut graph_events: MessageWriter<AssetEvent<AnimationGraph>>,
+    providers: Res<pose_extension::PoseNodeRegistry>,
+    mut unbound: Query<
         (
             Entity,
             &AnimationGraphRef,
@@ -627,13 +915,16 @@ pub(crate) fn bind_animation_graphs(
             Option<&AnimationSources>,
             Option<&AnimationParams>,
             Option<&AnimationGraphUnread>,
+            Option<&mut AnimationGraphBound>,
         ),
-        Without<AnimationGraphBound>,
+        Or<(Without<AnimationGraphBound>, With<RefreshGraphClips>)>,
     >,
-    children: Query<&Children>,
-    names: Query<&Name>,
+    parents: Query<&ChildOf>,
+    players: Query<(&AnimationPlayer, &AnimationGraphHandle)>,
 ) {
-    for (entity, graph_ref, source, sources, params, unread) in &unbound {
+    let children = &rig_targets.children;
+    let names = &rig_targets.names;
+    for (entity, graph_ref, source, sources, params, unread, previous) in &mut unbound {
         // The component left at its default names no file, and an entity
         // holding one is left to whatever else drives its skeleton.
         if graph_ref.path.is_empty() {
@@ -662,35 +953,191 @@ pub(crate) fn bind_animation_graphs(
             ));
             continue;
         };
-        let Some(loaded) = sources
-            .0
-            .iter()
-            .map(|handle| gltfs.get(handle))
-            .collect::<Option<Vec<_>>>()
-        else {
+        let mut files = HashMap::new();
+        let mut waiting = false;
+        for (path, handle) in wanted.iter().zip(&sources.0) {
+            if let Some(file) = gltfs.get(handle) {
+                files.insert(path.as_str(), file);
+            } else if !asset_server.load_state(handle.id()).is_failed()
+                || def.states.iter().any(|s| match &s.motion {
+                    AnimationMotion::SubtreeOverride { base, .. } => base.source == *path,
+                    motion => motion_clips(motion).iter().any(|c| c.source == *path),
+                })
+            {
+                waiting = true;
+                break;
+            }
+        }
+        if waiting {
             continue;
-        };
-        let files: HashMap<&str, &Gltf> = wanted
-            .iter()
-            .map(String::as_str)
-            .zip(loaded.iter().copied())
-            .collect();
+        }
+
+        // The gait clock needs the real clip lengths before the binding is cached.
+        if def.states.iter().any(|state| {
+            if let AnimationMotion::PoseGraph(name)=&state.motion && let Ok(plan)=pose::PosePlan::compile(&def.pose_graphs,name) {
+                return plan.order.iter().any(|(_,n)| matches!(&n.kind,pose::PoseNodeKind::Clip(c) if files.get(c.source.as_str()).and_then(|f|f.named_animations.get(c.clip.as_str())).is_some_and(|h|!clips.contains(h))));
+            }
+            let needs_clip = |c:&AnimationClipRef|files.get(c.source.as_str()).and_then(|f|f.named_animations.get(c.clip.as_str())).is_some_and(|h|!clips.contains(h));
+            if let Some((over,..))=state.overlay_settings(){
+                return needs_clip(over) || motion_clips(&state.motion).into_iter().any(needs_clip)
+            }
+            matches!(&state.motion,AnimationMotion::Blend1d{points,..} if points.iter().any(|p|p.contacts.is_some_and(GaitContacts::valid)&&needs_clip(&p.clip)))
+        }) {continue;}
 
         let Some(&root) =
-            descendants_named(entity, &graph_ref.skeleton_root, &children, &names).first()
+            descendants_named(entity, &graph_ref.skeleton_root, children, names).first()
         else {
             continue;
         };
 
         let mut graph = AnimationGraph::new();
+        let mut overlay_diagnostics = HashMap::new();
         let mut states = Vec::new();
         let mut by_name = HashMap::new();
-        for state in &def.states {
-            let Some(bound) = compile_state(state, &files, &clips, &mut graph) else {
+        for original in &def.states {
+            let lowered = pose::native_state(original, &def.pose_graphs);
+            let state = lowered.as_ref().unwrap_or(original);
+            let is_float = |name: &str| {
+                def.parameters
+                    .iter()
+                    .any(|p| p.name == name && p.kind == AnimationParameterKind::Float)
+            };
+            if let AnimationMotion::Blend2d {
+                x_parameter,
+                y_parameter,
+                ..
+            } = &state.motion
+                && (x_parameter.is_empty()
+                    || y_parameter.is_empty()
+                    || x_parameter == y_parameter
+                    || !is_float(x_parameter)
+                    || !is_float(y_parameter))
+            {
+                warn!(
+                    "animation state {} needs two distinct, declared float axes",
+                    state.name
+                );
+                continue;
+            }
+            let mut layered = None;
+            if let Some((_, subtree, weight_parameter)) = state.overlay_settings() {
+                let valid_base_axis = match &state.motion {
+                    AnimationMotion::Blend1d { parameter, .. } => is_float(parameter),
+                    _ => true,
+                };
+                if valid_base_axis
+                    && !state.motion.uses_blend_axis(weight_parameter)
+                    && is_float(weight_parameter)
+                {
+                    layered = overlay::compile(
+                        state,
+                        root,
+                        &files,
+                        &mut clips,
+                        &mut graph,
+                        &rig_targets,
+                        &mut commands,
+                    );
+                }
+                if layered
+                    .as_ref()
+                    .and_then(|s| s.overlay.as_ref())
+                    .is_none_or(|l| !l.available)
+                {
+                    let reason = if rig_targets.subtree(root, subtree).is_none() {
+                        format!("Bone subtree not found or ambiguous: {subtree}")
+                    } else {
+                        format!("Overlay unavailable for subtree: {subtree}")
+                    };
+                    warn!("State {}: {reason}; playing the base motion.", state.name);
+                    overlay_diagnostics.insert(state.name.clone(), reason);
+                }
+            }
+            let compiled = if matches!(state.motion, AnimationMotion::PoseGraph(_)) {
+                match pose_runtime::compile(
+                    state,
+                    def,
+                    &files,
+                    &mut clips,
+                    &mut graph,
+                    root,
+                    &rig_targets,
+                    &providers,
+                ) {
+                    Ok(state) => Some(state),
+                    Err(reason) => {
+                        warn!("Pose graph in {}: {reason}", state.name);
+                        None
+                    }
+                }
+            } else {
+                layered.or_else(|| compile_state(state, &files, &clips, &mut graph))
+            };
+            let Some(mut bound) = compiled else {
                 continue;
             };
+            if let Some(program) = &bound.program {
+                let paths = program.missing_masks().collect::<Vec<_>>();
+                if !paths.is_empty() {
+                    overlay_diagnostics.insert(
+                        state.name.clone(),
+                        format!("Unavailable bone subtree: {}", paths.join(", ")),
+                    );
+                }
+            }
+            if let Some(lock) = &state.foot_lock {
+                let release = foot_lock::Release::from_lock(lock);
+                bound.legs = [&lock.left_toe, &lock.right_toe].map(|toe| {
+                    foot_lock::Leg::resolve(root, toe, release, children, names, &parents)
+                });
+            }
             by_name.insert(state.name.clone(), states.len());
             states.push(bound);
+        }
+        commands.entity(entity).remove::<RefreshGraphClips>();
+        let dormant = states.iter().any(|s| {
+            s.overlay.as_ref().is_some_and(|l| !l.available)
+                || s.program
+                    .as_ref()
+                    .is_some_and(|p| p.missing_masks().next().is_some())
+        });
+        if let Some(mut previous) = previous {
+            if previous.player == root
+                && previous.by_name == by_name
+                && same_clip_layout(&previous.states, &states)
+                && let Some(mut live) = graphs.get_mut(&previous.graph)
+                && refresh_clip_nodes(&mut live, &graph)
+            {
+                for (state, old) in states.iter_mut().zip(&previous.states) {
+                    state.gait_phase = old.gait_phase;
+                    if let (Some(new), Some(before)) = (&mut state.program, &old.program) {
+                        new.resume(before);
+                    }
+                    if let Some(layer) = &old.overlay
+                        && players.get(root).is_ok_and(|(p, installed)| {
+                            installed.0 == previous.graph && p.animation(layer.overlay).is_some()
+                        })
+                    {
+                        if let Some(new_layer) = &mut state.overlay {
+                            new_layer.resume_after_refresh(layer);
+                        }
+                        layer.release(root, &mut commands);
+                    }
+                }
+                // Bevy normally publishes asset changes after animation. The
+                // current frame must evaluate the new clips' target paths.
+                graph_events.write(AssetEvent::Modified {
+                    id: previous.graph.id(),
+                });
+                previous.pose_definition =
+                    (!def.pose_graphs.is_empty()).then(|| Box::new(def.clone()));
+                previous.states = states;
+                previous.overlay_diagnostics = overlay_diagnostics;
+                if dormant || previous.repair_definition.is_some() {
+                    previous.repair_definition = Some(Box::new(def.clone()));
+                }
+                continue;
+            }
         }
         let graph = graphs.add(graph);
 
@@ -703,12 +1150,25 @@ pub(crate) fn bind_animation_graphs(
         // is the blend's own weight, written each frame.
         let mut player = AnimationPlayer::default();
         let mut transitions = AnimationTransitions::new();
-        for state in states.iter().filter(|state| state.blend) {
+        for state in states.iter().filter(|state| {
+            state.blend && !state.overlay.as_ref().is_some_and(|l| l.blend.is_none())
+        }) {
             for clip in &state.clips {
                 player
                     .play(clip.node)
                     .set_repeat(RepeatAnimation::Forever)
                     .set_speed(state.speed)
+                    .set_weight(0.0);
+            }
+        }
+        for blend in states
+            .iter()
+            .filter_map(|s| s.overlay.as_ref()?.blend.as_ref())
+        {
+            for &node in &blend.samples {
+                player
+                    .play(node)
+                    .set_repeat(RepeatAnimation::Forever)
                     .set_weight(0.0);
             }
         }
@@ -741,6 +1201,10 @@ pub(crate) fn bind_animation_graphs(
                 transition: None,
             },
             AnimationGraphBound {
+                overlay_diagnostics,
+                pose_definition: (!def.pose_graphs.is_empty()).then(|| Box::new(def.clone())),
+                repair_definition: dormant.then(|| Box::new(def.clone())),
+                plant: None,
                 player: root,
                 graph,
                 states,
@@ -749,6 +1213,48 @@ pub(crate) fn bind_animation_graphs(
             },
         ));
     }
+}
+
+// A source edit can change which authored samples or states compile. Preserve
+// active node indices only when they still mean the same thing.
+fn same_clip_layout(old: &[BoundState], new: &[BoundState]) -> bool {
+    fn sample(s: &BoundClip) -> (AnimationNodeIndex, &str, &str) {
+        (s.node, &s.source, &s.clip)
+    }
+    old.len() == new.len()
+        && old.iter().zip(new).all(|(a, b)| {
+            a.node == b.node
+                && a.overlay.is_some() == b.overlay.is_some()
+                && a.clips.iter().map(sample).eq(b.clips.iter().map(sample))
+        })
+}
+
+fn refresh_clip_nodes(live: &mut AnimationGraph, new: &AnimationGraph) -> bool {
+    use bevy::animation::graph::AnimationNodeType;
+    fn edges(
+        g: &AnimationGraph,
+    ) -> impl Iterator<Item = (AnimationNodeIndex, AnimationNodeIndex)> + '_ {
+        g.graph.raw_edges().iter().map(|e| (e.source(), e.target()))
+    }
+    if live.root != new.root
+        || !edges(live).eq(edges(new))
+        || live.graph.node_count() != new.graph.node_count()
+        || live
+            .graph
+            .node_weights()
+            .zip(new.graph.node_weights())
+            .any(|(a, b)| {
+                std::mem::discriminant(&a.node_type) != std::mem::discriminant(&b.node_type)
+            })
+    {
+        return false;
+    }
+    for (a, b) in live.graph.node_weights_mut().zip(new.graph.node_weights()) {
+        if let AnimationNodeType::Clip(clip) = &b.node_type {
+            a.node_type = AnimationNodeType::Clip(clip.clone());
+        }
+    }
+    true
 }
 
 /// Drops what an edited graph file compiled to, so the next binding is of
@@ -760,25 +1266,86 @@ pub(crate) fn bind_animation_graphs(
 pub(crate) fn rebind_edited_graphs(
     mut commands: Commands,
     mut edits: MessageReader<AssetEvent<AnimationGraphAsset>>,
+    mut clip_edits: MessageReader<AssetEvent<AnimationClip>>,
+    mut file_edits: MessageReader<AssetEvent<Gltf>>,
     assets: Res<Assets<AnimationGraphAsset>>,
-    bound: Query<(Entity, &AnimationGraphSource, &AnimationGraphBound)>,
+    bound: Query<(
+        Entity,
+        &AnimationGraphSource,
+        &AnimationGraphBound,
+        Option<&AnimationSources>,
+    )>,
 ) {
-    let edited: Vec<AssetId<AnimationGraphAsset>> = edits
+    let edited: Vec<_> = edits
         .read()
-        .filter_map(|edit| match edit {
+        .filter_map(|e| match e {
             AssetEvent::Modified { id } => Some(*id),
             _ => None,
         })
         .collect();
-    if edited.is_empty() {
+    let clips: Vec<_> = clip_edits
+        .read()
+        .filter_map(|e| match e {
+            AssetEvent::Modified { id } => Some(*id),
+            _ => None,
+        })
+        .collect();
+    let files: Vec<_> = file_edits
+        .read()
+        .filter_map(|e| match e {
+            AssetEvent::Modified { id } => Some(*id),
+            _ => None,
+        })
+        .collect();
+    if edited.is_empty() && clips.is_empty() && files.is_empty() {
         return;
     }
-    for (entity, source, bound) in &bound {
-        if !edited.contains(&source.0.id()) {
+    for (entity, source, bound, held) in &bound {
+        let layer_clip_changed = bound
+            .states
+            .iter()
+            .filter_map(|state| state.overlay.as_ref())
+            .any(|layer| layer.inputs.iter().any(|id| clips.contains(id)));
+        let layer_file_changed = held
+            .is_some_and(|sources| sources.0.iter().any(|h| files.contains(&h.id())))
+            && assets
+                .get(&source.0)
+                .is_some_and(|a| a.def.states.iter().any(|s| s.overlay_settings().is_some()));
+        let program_changed = bound.states.iter().any(|s| s.program.is_some())
+            && (held.is_some_and(|h| h.0.iter().any(|f| files.contains(&f.id())))
+                || bound
+                    .states
+                    .iter()
+                    .filter_map(|s| s.program.as_ref())
+                    .any(|p| p.source_ids.iter().any(|id| clips.contains(id))));
+        if !edited.contains(&source.0.id())
+            && !layer_clip_changed
+            && !layer_file_changed
+            && !program_changed
+        {
+            continue;
+        }
+        if edited.contains(&source.0.id())
+            && !layer_clip_changed
+            && !layer_file_changed
+            && !program_changed
+            && let Some(before) = bound.pose_definition.as_deref()
+            && assets
+                .get(&source.0)
+                .is_some_and(|a| before.same_playback_as(&a.def))
+        {
             continue;
         }
         let mut entity = commands.entity(entity);
-        entity.remove::<AnimationGraphBound>();
+        if !edited.contains(&source.0.id())
+            || assets
+                .get(&source.0)
+                .is_some_and(|a| bound.is_subtree_repair(&a.def))
+        {
+            entity.insert(RefreshGraphClips);
+            continue;
+        }
+        entity.remove::<(RefreshGraphClips, AnimationGraphBound)>();
         // The held files are only reloaded when the edit moved a clip to
         // another file, so a graph handed its files rather than loading them
         // keeps them.
@@ -794,27 +1361,43 @@ pub(crate) fn rebind_edited_graphs(
 /// Runs the state machine: takes whichever transition its conditions and its
 /// exit time allow, then writes the weights the states in play ask for.
 pub(crate) fn advance_animation_graphs(
+    mut commands: Commands,
     time: Res<Time>,
     assets: Res<Assets<AnimationGraphAsset>>,
     mut graphs: ResMut<Assets<AnimationGraph>>,
     mut graphed: Query<(
         Entity,
         &AnimationGraphSource,
-        &AnimationGraphBound,
+        &mut AnimationGraphBound,
         &mut AnimationParams,
         &mut AnimationGraphPlayback,
     )>,
-    mut players: Query<(&mut AnimationPlayer, &mut AnimationTransitions)>,
+    mut players: Query<(
+        &mut AnimationPlayer,
+        &mut AnimationTransitions,
+        &AnimationGraphHandle,
+    )>,
     mut finished: MessageWriter<AnimationStateFinished>,
+    mut steps: MessageWriter<GaitFootstep>,
 ) {
     let delta = time.delta_secs();
-    for (entity, source, bound, mut params, mut playback) in &mut graphed {
+    for (entity, source, mut bound, mut params, mut playback) in &mut graphed {
         let Some(def) = assets.get(&source.0).map(|asset| &asset.def) else {
             continue;
         };
-        let Ok((mut player, mut transitions)) = players.get_mut(bound.player) else {
+        let Ok((mut player, mut transitions, installed)) = players.get_mut(bound.player) else {
+            // Reloading a scene replaces its Armature entity but keeps the rig.
+            // Let the binder resolve the new skeleton on its next pass.
+            if commands.get_entity(bound.player).is_err() {
+                commands.entity(entity).remove::<AnimationGraphBound>();
+            }
             continue;
         };
+
+        // Clip previews can temporarily borrow this player with a different graph.
+        if installed.0 != bound.graph {
+            continue;
+        }
 
         let current = bound
             .by_name
@@ -831,7 +1414,7 @@ pub(crate) fn advance_animation_graphs(
         }
 
         let normalized = current.map_or(1.0, |state| normalized_time(&player, state));
-        match pick_transition(def, bound, &params, &playback.state, normalized) {
+        match pick_transition(def, &bound, &params, &playback.state, normalized) {
             Some(taken) => {
                 let transition = &def.transitions[taken];
                 for condition in &transition.conditions {
@@ -865,7 +1448,24 @@ pub(crate) fn advance_animation_graphs(
             }
         }
 
-        write_weights(bound, &params, &mut player, &mut graphs);
+        let current = bound.node(&playback.state);
+        write_weights(
+            &mut bound,
+            &params,
+            &mut player,
+            &mut graphs,
+            delta,
+            &mut commands,
+            |node, foot, count| {
+                if Some(node) == current {
+                    steps.write(GaitFootstep {
+                        entity,
+                        foot,
+                        count,
+                    });
+                }
+            },
+        );
     }
 }
 
@@ -874,9 +1474,25 @@ pub(crate) fn advance_animation_graphs(
 fn graph_sources(def: &AnimationGraphDef) -> Vec<String> {
     let mut sources: Vec<String> = Vec::new();
     for state in &def.states {
-        for clip in motion_clips(&state.motion) {
+        for clip in motion_clips(&state.motion)
+            .into_iter()
+            .chain(state.overlay_settings().map(|(c, ..)| c))
+        {
             if !sources.contains(&clip.source) {
                 sources.push(clip.source.clone());
+            }
+        }
+    }
+    for state in &def.states {
+        if let AnimationMotion::PoseGraph(name) = &state.motion
+            && let Ok(plan) = pose::PosePlan::compile(&def.pose_graphs, name)
+        {
+            for (_, n) in plan.order {
+                if let pose::PoseNodeKind::Clip(c) = &n.kind
+                    && !sources.contains(&c.source)
+                {
+                    sources.push(c.source.clone());
+                }
             }
         }
     }
@@ -886,7 +1502,10 @@ fn graph_sources(def: &AnimationGraphDef) -> Vec<String> {
 /// Every clip a motion names, a single clip included.
 fn motion_clips(motion: &AnimationMotion) -> Vec<&AnimationClipRef> {
     match motion {
+        AnimationMotion::PoseGraph(_) => vec![],
         AnimationMotion::Clip(clip) => vec![clip],
+        AnimationMotion::SubtreeOverride { base, overlay, .. } => vec![base, overlay],
+        AnimationMotion::Blend2d { points, .. } => points.iter().map(|point| &point.clip).collect(),
         AnimationMotion::Blend1d { points, .. } => points.iter().map(|point| &point.clip).collect(),
     }
 }
@@ -900,22 +1519,83 @@ fn compile_state(
     graph: &mut AnimationGraph,
 ) -> Option<BoundState> {
     match &state.motion {
-        AnimationMotion::Clip(clip_ref) => {
+        AnimationMotion::PoseGraph(_) => None,
+        AnimationMotion::Clip(clip_ref)
+        | AnimationMotion::SubtreeOverride { base: clip_ref, .. } => {
             let (handle, duration) = resolve_clip(&state.name, clip_ref, files, clips)?;
             let node = graph.add_clip(handle, 1.0, graph.root);
             Some(BoundState {
+                program: None,
+                overlay: None,
+                plane: None,
+                legs: [None; 2],
+                gait_phase: None,
                 node,
                 blend: false,
                 parameter: String::new(),
                 looped: state.looped,
                 speed: state.speed,
                 clips: vec![BoundClip {
+                    stride_metres: 0.0,
+                    contacts: None,
                     node,
                     threshold: 0.0,
                     duration,
                     source: clip_ref.source.clone(),
                     clip: clip_ref.clip.clone(),
                 }],
+            })
+        }
+        AnimationMotion::Blend2d {
+            x_parameter,
+            y_parameter,
+            points,
+        } => {
+            let plane = match BoundPlane::new(y_parameter, points) {
+                Ok(t) => t,
+                Err(why) => {
+                    warn!("animation state {}: {why}", state.name);
+                    return None;
+                }
+            };
+            if x_parameter.is_empty() || y_parameter.is_empty() || x_parameter == y_parameter {
+                warn!(
+                    "animation state {} requires distinct X and Y parameters",
+                    state.name
+                );
+                return None;
+            }
+            // Resolve every clip before adding nodes; dropping a vertex changes the mesh.
+            let resolved = points
+                .iter()
+                .map(|p| resolve_clip(&state.name, &p.clip, files, clips))
+                .collect::<Option<Vec<_>>>()?;
+            let node = graph.add_blend(0.0, graph.root);
+            let clips = points
+                .iter()
+                .zip(resolved)
+                .map(|(point, (handle, duration))| BoundClip {
+                    node: graph.add_clip(handle, 1.0, node),
+                    duration,
+                    threshold: 0.0,
+                    stride_metres: 0.0,
+                    contacts: None,
+                    source: point.clip.source.clone(),
+                    clip: point.clip.clip.clone(),
+                })
+                .collect();
+            Some(BoundState {
+                program: None,
+                overlay: None,
+                plane: Some(plane),
+                parameter: x_parameter.clone(),
+                node,
+                clips,
+                blend: true,
+                legs: [None; 2],
+                gait_phase: None,
+                looped: state.looped,
+                speed: state.speed,
             })
         }
         AnimationMotion::Blend1d { parameter, points } => {
@@ -925,6 +1605,8 @@ fn compile_state(
                 .filter_map(|point| {
                     let (handle, duration) = resolve_clip(&state.name, &point.clip, files, clips)?;
                     Some(BoundClip {
+                        stride_metres: point.stride_metres,
+                        contacts: point.contacts.filter(|c| c.valid()),
                         node: graph.add_clip(handle, 1.0, blend),
                         threshold: point.threshold,
                         duration,
@@ -939,6 +1621,11 @@ fn compile_state(
             }
             bound.sort_by(|a, b| a.threshold.total_cmp(&b.threshold));
             Some(BoundState {
+                program: None,
+                overlay: None,
+                plane: None,
+                legs: [None; 2],
+                gait_phase: None,
                 node: blend,
                 blend: true,
                 parameter: parameter.clone(),
@@ -992,6 +1679,37 @@ fn enter_state(
     } else {
         RepeatAnimation::Never
     };
+    if let Some(program) = &bound.program {
+        pose_runtime::start(program, player, bound.speed, repeat);
+        for clip in &bound.clips {
+            player
+                .start(clip.node)
+                .set_speed(bound.speed)
+                .set_repeat(repeat)
+                .set_weight(0.);
+        }
+    }
+    if let Some(layer) = &bound.overlay
+        && layer.blend.is_some()
+    {
+        player
+            .start(layer.overlay)
+            .set_repeat(RepeatAnimation::Forever)
+            .set_speed(bound.speed)
+            .set_weight(0.0);
+    } else if let Some(layer) = &bound.overlay {
+        for (node, weight) in [
+            (bound.clips[0].node, 1.0),
+            (layer.base, 1.0),
+            (layer.overlay, 0.0),
+        ] {
+            player
+                .start(node)
+                .set_repeat(repeat)
+                .set_speed(bound.speed)
+                .set_weight(weight);
+        }
+    }
     let active = transitions.play(player, bound.node, crossfade);
     active.set_repeat(repeat).set_speed(bound.speed);
     if bound.blend {
@@ -1095,23 +1813,95 @@ fn ran_out(player: &AnimationPlayer, bound: &BoundState) -> bool {
 /// Writes the weights the states in play ask for: the mix inside each blend,
 /// and the share of the pose the blend itself takes.
 fn write_weights(
-    bound: &AnimationGraphBound,
+    bound: &mut AnimationGraphBound,
     params: &AnimationParams,
     player: &mut AnimationPlayer,
     graphs: &mut Assets<AnimationGraph>,
+    delta: f32,
+    commands: &mut Commands,
+    mut step: impl FnMut(AnimationNodeIndex, GaitFoot, u32),
 ) {
     let mut shares: Vec<(AnimationNodeIndex, f32)> = Vec::new();
-    for state in bound.states.iter().filter(|state| state.blend) {
+    for state in bound.states.iter_mut().filter(|state| state.blend) {
         shares.push((
             state.node,
             player
                 .animation(state.node)
                 .map_or(0.0, ActiveAnimation::weight),
         ));
-        let mix = blend_weights(&state.clips, params.float(&state.parameter));
-        for (clip, weight) in state.clips.iter().zip(mix) {
+        if state.program.is_some() {
+            continue;
+        }
+        let parameter = params.float(&state.parameter);
+        let layer_weight = state.overlay.as_mut().map_or(0.0, |layer| {
+            let requested = layer
+                .blend
+                .as_ref()
+                .map_or(parameter, |b| params.float(&b.weight_parameter));
+            layer.effective_weight(requested, delta, player.animation(state.node).is_some())
+        });
+        if let Some(layer) = &state.overlay
+            && layer.blend.is_none()
+        {
+            if player.animation(state.node).is_some() {
+                if let Some(base) = player.animation_mut(layer.base) {
+                    base.set_weight(1. - layer_weight);
+                }
+                if let Some(over) = player.animation_mut(layer.overlay) {
+                    over.set_weight(layer_weight);
+                }
+            } else if player.animation(layer.base).is_some() {
+                layer.release(bound.player, commands);
+                for n in [state.clips[0].node, layer.base, layer.overlay] {
+                    player.stop(n);
+                }
+            }
+            continue;
+        }
+        let line_weights;
+        let mix: &[f32] = if let Some(plane) = &mut state.plane {
+            plane.space.write_weights(
+                Vec2::new(parameter, params.float(&plane.y)),
+                &mut plane.weights,
+            );
+            &plane.weights
+        } else {
+            line_weights = blend_weights(&state.clips, parameter);
+            gait::synchronize(state, &line_weights, parameter, player, delta, &mut step);
+            &line_weights
+        };
+        for (clip, &weight) in state.clips.iter().zip(mix) {
             if let Some(active) = player.animation_mut(clip.node) {
                 active.set_weight(weight);
+            }
+        }
+        if let Some(layer) = &state.overlay
+            && let Some(blend) = &layer.blend
+        {
+            shares.push((layer.base, 1.0 - layer_weight));
+            // Mirror the native base playheads after gait synchronization.
+            // Events and state time are still read only from the original base clocks.
+            for ((clip, &node), &share) in state.clips.iter().zip(&blend.samples).zip(mix) {
+                if let Some(clock) = player.animation(clip.node) {
+                    let (seek, speed, paused) =
+                        (clock.seek_time(), clock.speed(), clock.is_paused());
+                    if let Some(upper) = player.animation_mut(node) {
+                        upper.set_seek_time(seek).set_speed(speed).set_weight(share);
+                        if paused {
+                            upper.pause();
+                        } else {
+                            upper.resume();
+                        }
+                    }
+                }
+            }
+            if player.animation(state.node).is_some() {
+                if let Some(over) = player.animation_mut(layer.overlay) {
+                    over.set_weight(layer_weight);
+                }
+            } else if player.animation(layer.overlay).is_some() {
+                layer.release(bound.player, commands);
+                player.stop(layer.overlay);
             }
         }
     }

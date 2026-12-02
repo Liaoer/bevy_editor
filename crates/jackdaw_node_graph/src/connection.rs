@@ -169,6 +169,7 @@ pub fn update_ghost_wire(
     terminal_transforms: Query<(&GraphTerminalView, &UiGlobalTransform)>,
     graph_nodes: Query<&GraphNode>,
     registry: Res<NodeTypeRegistry>,
+    descriptors: Query<&crate::InstanceDescriptor>,
     viewports: Query<(&ComputedNode, &UiGlobalTransform), With<GraphCanvasViewport>>,
     index: Res<CanvasWorldIndex>,
     node_parents: Query<&ChildOf, With<GraphNode>>,
@@ -216,7 +217,13 @@ pub fn update_ghost_wire(
     let src_type: Option<String> = graph_nodes
         .get(source_node)
         .ok()
-        .and_then(|node| registry.get(&node.node_type))
+        .and_then(|node| {
+            descriptors
+                .get(source_node)
+                .ok()
+                .map(|d| &d.0)
+                .or_else(|| registry.get(&node.node_type))
+        })
         .and_then(|desc| desc.outputs.get(source_terminal_idx as usize))
         .map(|term| term.data_type.clone());
     let Some(src_type) = src_type else {
@@ -233,7 +240,17 @@ pub fn update_ghost_wire(
         let Ok(target_node) = graph_nodes.get(view.node) else {
             continue;
         };
-        let Some(descriptor) = registry.get(&target_node.node_type) else {
+        if node_parents.get(view.node).ok().map(ChildOf::parent)
+            != node_parents.get(source_node).ok().map(ChildOf::parent)
+        {
+            continue;
+        }
+        let Some(descriptor) = descriptors
+            .get(view.node)
+            .ok()
+            .map(|d| &d.0)
+            .or_else(|| registry.get(&target_node.node_type))
+        else {
             continue;
         };
         let Some(term_desc) = descriptor.inputs.get(view.index as usize) else {

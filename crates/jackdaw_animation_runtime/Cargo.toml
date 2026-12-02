@@ -23,6 +23,7 @@ bevy = { git = "https://github.com/bevyengine/bevy", branch = "main", default-fe
     "bevy_scene",
 ] }
 serde = { workspace = true, features = ["derive"] }
+spade = "2.15.1"
 # A graph asset is a BSN document, and reading one back into its reflected
 # fields is the same conversion a scene's components take.
 jackdaw_bsn = { version = "0.21.0-dev", path = "../jackdaw_bsn" }

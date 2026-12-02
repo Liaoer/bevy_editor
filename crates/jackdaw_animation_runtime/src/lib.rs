@@ -176,6 +176,17 @@ pub struct AnimationRuntimePlugin;
 
 impl Plugin for AnimationRuntimePlugin {
     fn build(&self, app: &mut App) {
+        graph::foot_lock::install(app);
+        app.init_resource::<graph::pose_extension::PoseNodeRegistry>();
+        graph::scene_reload::install(app);
+        app.add_systems(
+            PostUpdate,
+            graph::pose_runtime::evaluate
+                .after(bevy::animation::advance_animations)
+                .before(bevy::animation::animate_targets),
+        );
+        app.add_observer(graph::overlay::release_discarded_binding);
+        app.add_message::<graph::GaitFootstep>();
         register_animation_set_types(app);
         graph::register_animation_graph_types(app);
         let graph_assets_can_be_loaded = app.is_plugin_added::<AssetPlugin>();

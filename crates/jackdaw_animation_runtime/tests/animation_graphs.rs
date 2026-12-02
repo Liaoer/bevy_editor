@@ -161,6 +161,8 @@ fn clip_state(name: &str, clip: &str, looped: bool) -> AnimationGraphState {
 
 fn blend_point(threshold: f32, clip: &str) -> AnimationBlendPoint {
     AnimationBlendPoint {
+        stride_metres: 0.0,
+        contacts: None,
         threshold,
         clip: AnimationClipRef {
             source: "rig.glb".to_string(),
@@ -253,6 +255,7 @@ fn a_float_sweep_hands_the_blend_from_idle_to_run() {
         ],
     );
     let def = AnimationGraphDef {
+        pose_graphs: Vec::new(),
         parameters: vec![AnimationParameterDef {
             name: "speed".to_string(),
             kind: AnimationParameterKind::Float,
@@ -320,6 +323,7 @@ fn a_trigger_runs_a_one_shot_state_and_returns_to_the_one_before_it() {
         &[("Idle", clip.clone()), ("Attack", clip.clone())],
     );
     let def = AnimationGraphDef {
+        pose_graphs: Vec::new(),
         parameters: vec![AnimationParameterDef {
             name: "attack".to_string(),
             kind: AnimationParameterKind::Trigger,
@@ -376,6 +380,7 @@ fn a_transition_waits_for_its_exit_time_before_it_is_taken() {
     let clip = sliding_clip(&mut app, &["Armature", "Hips"]);
     let source = source_holding(&mut app, &[("Idle", clip.clone()), ("Walk", clip.clone())]);
     let def = AnimationGraphDef {
+        pose_graphs: Vec::new(),
         parameters: Vec::new(),
         states: vec![
             clip_state("idle", "Idle", true),
@@ -425,6 +430,7 @@ fn an_any_state_transition_fires_from_every_state() {
         ],
     );
     let def = AnimationGraphDef {
+        pose_graphs: Vec::new(),
         parameters: vec![
             AnimationParameterDef {
                 name: "speed".to_string(),
@@ -656,6 +662,7 @@ jackdaw_animation_runtime::graph::AnimationGraphDef {
     assert_eq!(
         def,
         AnimationGraphDef {
+            pose_graphs: Vec::new(),
             parameters: vec![
                 AnimationParameterDef {
                     name: "speed".to_string(),
@@ -762,6 +769,7 @@ fn a_blend_entered_without_a_fade_carries_the_pose_from_its_first_frame() {
     let run = sliding_clip(&mut app, &["Armature", "Hips"]);
     let source = source_holding(&mut app, &[("Idle", idle.clone()), ("Run", run.clone())]);
     let def = AnimationGraphDef {
+        pose_graphs: Vec::new(),
         parameters: Vec::new(),
         states: vec![AnimationGraphState {
             name: "locomotion".to_string(),
@@ -793,6 +801,7 @@ fn a_crossfade_hands_the_pose_over_and_leaves_no_weight_on_the_state_it_left() {
     let walk = sliding_clip(&mut app, &["Armature", "Hips"]);
     let source = source_holding(&mut app, &[("Idle", idle.clone()), ("Walk", walk.clone())]);
     let def = AnimationGraphDef {
+        pose_graphs: Vec::new(),
         parameters: vec![AnimationParameterDef {
             name: "speed".to_string(),
             kind: AnimationParameterKind::Float,
@@ -850,6 +859,7 @@ fn an_edited_graph_takes_the_moves_and_the_states_the_edit_added() {
     let walk = sliding_clip(&mut app, &["Armature", "Hips"]);
     let source = source_holding(&mut app, &[("Idle", idle.clone()), ("Walk", walk.clone())]);
     let def = AnimationGraphDef {
+        pose_graphs: Vec::new(),
         parameters: Vec::new(),
         states: vec![clip_state("idle", "Idle", true)],
         transitions: Vec::new(),
@@ -948,6 +958,7 @@ fn a_blend_state_fires_the_markers_of_the_clip_it_leads_with() {
     let walk = sliding_clip(&mut app, &["Armature", "Hips"]);
     let source = source_holding(&mut app, &[("Idle", idle), ("Walk", walk)]);
     let def = AnimationGraphDef {
+        pose_graphs: Vec::new(),
         parameters: vec![AnimationParameterDef {
             name: "speed".to_string(),
             kind: AnimationParameterKind::Float,
@@ -990,6 +1001,7 @@ fn a_clip_that_takes_the_blend_partway_through_sends_no_marker_behind_it() {
     let walk = sliding_clip(&mut app, &["Armature", "Hips"]);
     let source = source_holding(&mut app, &[("Idle", idle), ("Walk", walk)]);
     let def = AnimationGraphDef {
+        pose_graphs: Vec::new(),
         parameters: vec![AnimationParameterDef {
             name: "speed".to_string(),
             kind: AnimationParameterKind::Float,
@@ -1077,4 +1089,172 @@ fn a_graph_file_in_another_folder_loads_under_a_plain_bsn_name() {
     }
 
     assert_eq!(loaded.expect("the graph file loads").entry, "idle");
+}
+
+#[test]
+fn a_calibrated_gait_advances_by_ground_distance_and_a_missing_stride_falls_back_to_time() {
+    use jackdaw_animation_runtime::graph::GaitContacts;
+    let mut app = animation_app();
+    let walk = sliding_clip(&mut app, &["Armature", "Hips"]);
+    let run = sliding_clip(&mut app, &["Armature", "Hips"]);
+    let source = source_holding(&mut app, &[("Walk", walk.clone()), ("Run", run)]);
+    let rigs = [3.0, 0.0].map(|run_stride| {
+        let point = |threshold, name, stride_metres| AnimationBlendPoint {
+            stride_metres,
+            contacts: Some(GaitContacts {
+                left: 0.0,
+                right: 0.5,
+            }),
+            ..blend_point(threshold, name)
+        };
+        let def = AnimationGraphDef {
+            states: vec![AnimationGraphState {
+                name: "move".into(),
+                motion: AnimationMotion::Blend1d {
+                    parameter: "speed".into(),
+                    points: vec![point(2.0, "Walk", 1.0), point(4.0, "Run", run_stride)],
+                },
+                ..default()
+            }],
+            entry: "move".into(),
+            ..default()
+        };
+        let rig = spawn_graphed_rig(&mut app, def, source.clone());
+        params(&mut app, rig).set_float("speed", 3.0);
+        rig
+    });
+    step(&mut app, millis(16));
+    step(&mut app, millis(16));
+    for (rig, expected) in rigs.into_iter().zip([1.5, 1.0]) {
+        let bound = app.world().get::<AnimationGraphBound>(rig).unwrap();
+        let graph = app
+            .world()
+            .resource::<Assets<AnimationGraph>>()
+            .get(&bound.graph)
+            .unwrap();
+        let leaf = graph
+            .nodes()
+            .find(|&n| matches!(&graph[n].node_type,AnimationNodeType::Clip(h) if h==&walk))
+            .unwrap();
+        let active = app
+            .world()
+            .get::<AnimationPlayer>(bound.player)
+            .unwrap()
+            .animation(leaf)
+            .unwrap();
+        assert!((active.speed() - expected).abs() < 0.0001);
+    }
+}
+
+#[test]
+fn sparse_overlay_keeps_base_channels_and_uses_only_the_base_event_clock() {
+    let mut app = animation_app();
+    let hip = sliding_clip(&mut app, &["Armature", "Hips"]);
+    let arm_ids = ["Armature", "Hips", "Arm"].map(Name::new);
+    let arm = AnimationTargetId::from_names(arm_ids.iter());
+    let translation = AnimatableKeyframeCurve::new([(0.0, Vec3::Y), (1.0, Vec3::Y)]).unwrap();
+    app.world_mut()
+        .resource_mut::<Assets<AnimationClip>>()
+        .get_mut(&hip)
+        .unwrap()
+        .add_curve_to_target(
+            arm,
+            AnimatableCurve::new(animated_field!(Transform::translation), translation),
+        );
+    let mut waving = AnimationClip::default();
+    waving.add_curve_to_target(
+        arm,
+        AnimatableCurve::new(
+            animated_field!(Transform::scale),
+            AnimatableKeyframeCurve::new([(0.0, Vec3::splat(4.0)), (1.0, Vec3::splat(4.0))])
+                .unwrap(),
+        ),
+    );
+    let waving = app
+        .world_mut()
+        .resource_mut::<Assets<AnimationClip>>()
+        .add(waving);
+    let source = source_holding(&mut app, &[("walk", hip), ("wave", waving)]);
+    let mut state = clip_state("move", "walk", true);
+    let AnimationMotion::Clip(base) = state.motion else {
+        unreachable!()
+    };
+    state.motion = AnimationMotion::SubtreeOverride {
+        overlay: AnimationClipRef {
+            source: base.source.clone(),
+            clip: "wave".into(),
+        },
+        base,
+        subtree: "Hips/Arm".into(),
+        weight_parameter: "layer".into(),
+    };
+    let def = AnimationGraphDef {
+        states: vec![state],
+        entry: "move".into(),
+        parameters: vec![AnimationParameterDef {
+            name: "layer".into(),
+            kind: AnimationParameterKind::Float,
+            default: 0.0,
+        }],
+        ..default()
+    };
+    let root = spawn_graphed_rig(&mut app, def, source);
+    let hips = app
+        .world_mut()
+        .query::<(Entity, &Name)>()
+        .iter(app.world())
+        .find(|(_, n)| n.as_str() == "Hips")
+        .unwrap()
+        .0;
+    let arm = app
+        .world_mut()
+        .spawn((
+            Name::new("Arm"),
+            Transform::from_scale(Vec3::splat(2.0)),
+            ChildOf(hips),
+        ))
+        .id();
+    clip_marker(&mut app, root, "walk", 0.12, "base-step");
+    clip_marker(&mut app, root, "wave", 0.12, "overlay-step");
+    for (weight, expected) in [(0.0, 2.0), (0.5, 3.0), (1.0, 4.0), (2.0, 4.0), (-1.0, 2.0)] {
+        params(&mut app, root).set_float("layer", weight);
+        for _ in 0..3 {
+            step(&mut app, millis(20));
+        }
+        let t = app.world().get::<Transform>(arm).unwrap();
+        assert!(t.scale.abs_diff_eq(Vec3::splat(expected), 1e-5));
+        assert!(
+            t.translation.abs_diff_eq(Vec3::Y, 1e-5),
+            "uncovered translation must stay on the base"
+        );
+    }
+    params(&mut app, root).set_float("layer", 1.0);
+    step(&mut app, millis(20));
+    let source = app
+        .world()
+        .get::<AnimationGraphSource>(root)
+        .unwrap()
+        .0
+        .clone();
+    let mut graphs = app
+        .world_mut()
+        .resource_mut::<Assets<AnimationGraphAsset>>();
+    graphs.get_mut(&source).unwrap().def.states[0] = clip_state("move", "walk", true);
+    for _ in 0..4 {
+        step(&mut app, millis(10));
+    }
+    assert!(
+        app.world()
+            .get::<Transform>(arm)
+            .unwrap()
+            .scale
+            .abs_diff_eq(Vec3::splat(2.0), 1e-5),
+        "removing a fully weighted sparse layer restores the unkeyed base scale"
+    );
+    let events = &app.world().resource::<Fired>().0;
+    assert_eq!(
+        events.iter().filter(|e| e.as_str() == "base-step").count(),
+        1
+    );
+    assert!(!events.iter().any(|e| e == "overlay-step"));
 }

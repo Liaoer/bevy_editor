@@ -1,0 +1,41 @@
+jackdaw_animation_runtime::graph::AnimationGraphDef {
+    entry: "WalkRunTyping",
+    parameters: [jackdaw_animation_runtime::graph::AnimationParameterDef { name: "speed", default: 1.5 },
+        jackdaw_animation_runtime::graph::AnimationParameterDef { name: "upper_weight", default: 0.7 }],
+    states: [jackdaw_animation_runtime::graph::AnimationGraphState {
+        name: "WalkRunTyping",
+        blend_overlay: Some(jackdaw_animation_runtime::graph::BlendOverlay {
+            clip: jackdaw_animation_runtime::graph::AnimationClipRef { source: "jan/jan.gltf", clip: "typing" },
+            subtree: "mixamorig:Hips/mixamorig:Spine",
+            weight_parameter: "upper_weight",
+        }),
+        foot_lock: Some(jackdaw_animation_runtime::graph::FootLock {
+            left_toe: "mixamorig:LeftToeBase",
+            right_toe: "mixamorig:RightToeBase",
+            ease_out_release_seconds: Some(0.1),
+            fade_held_offset: true,
+            align_release_to_travel: true,
+        }),
+        motion: jackdaw_animation_runtime::graph::AnimationMotion::Blend1d {
+            parameter: "speed",
+            points: [
+                jackdaw_animation_runtime::graph::AnimationBlendPoint {
+                    threshold: 0.0,
+                    clip: jackdaw_animation_runtime::graph::AnimationClipRef { source: "jan/jan.gltf", clip: "idle" },
+                },
+                jackdaw_animation_runtime::graph::AnimationBlendPoint {
+                    threshold: 1.5,
+                    stride_metres: 1.90,
+                    contacts: Some(jackdaw_animation_runtime::graph::GaitContacts { left: 0.3125, right: 0.8125 }),
+                    clip: jackdaw_animation_runtime::graph::AnimationClipRef { source: "jan/jan.gltf", clip: "walk" },
+                },
+                jackdaw_animation_runtime::graph::AnimationBlendPoint {
+                    threshold: 6.0,
+                    stride_metres: 4.14,
+                    contacts: Some(jackdaw_animation_runtime::graph::GaitContacts { left: 0.35, right: 0.8125 }),
+                    clip: jackdaw_animation_runtime::graph::AnimationClipRef { source: "jan/jan.gltf", clip: "run" },
+                },
+            ],
+        },
+    }],
+}

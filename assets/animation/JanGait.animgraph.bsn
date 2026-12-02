@@ -1,0 +1,35 @@
+jackdaw_animation_runtime::graph::AnimationGraphDef {
+    entry: "Locomotion",
+    parameters: [jackdaw_animation_runtime::graph::AnimationParameterDef { name: "speed" }],
+    states: [jackdaw_animation_runtime::graph::AnimationGraphState {
+        name: "Locomotion",
+        foot_lock: Some(jackdaw_animation_runtime::graph::FootLock {
+            left_toe: "mixamorig:LeftToeBase",
+            right_toe: "mixamorig:RightToeBase",
+            ease_out_release_seconds: Some(0.1),
+            fade_held_offset: true,
+            align_release_to_travel: true,
+        }),
+        motion: jackdaw_animation_runtime::graph::AnimationMotion::Blend1d {
+            parameter: "speed",
+            points: [
+                jackdaw_animation_runtime::graph::AnimationBlendPoint {
+                    threshold: 0.0,
+                    clip: jackdaw_animation_runtime::graph::AnimationClipRef { source: "jan/jan.gltf", clip: "idle" },
+                },
+                jackdaw_animation_runtime::graph::AnimationBlendPoint {
+                    threshold: 1.5,
+                    stride_metres: 1.90,
+                    contacts: Some(jackdaw_animation_runtime::graph::GaitContacts { left: 0.3125, right: 0.8125 }),
+                    clip: jackdaw_animation_runtime::graph::AnimationClipRef { source: "jan/jan.gltf", clip: "walk" },
+                },
+                jackdaw_animation_runtime::graph::AnimationBlendPoint {
+                    threshold: 6.0,
+                    stride_metres: 4.14,
+                    contacts: Some(jackdaw_animation_runtime::graph::GaitContacts { left: 0.35, right: 0.8125 }),
+                    clip: jackdaw_animation_runtime::graph::AnimationClipRef { source: "jan/jan.gltf", clip: "run" },
+                },
+            ],
+        },
+    }],
+}

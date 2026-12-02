@@ -10,7 +10,8 @@ use bevy::prelude::*;
 use bevy::ui::Checked;
 use bevy::ui_widgets::{SliderValue, ValueChange};
 use jackdaw_animation_runtime::{
-    AnimationGraphPlayback, AnimationGraphRef, AnimationParameterKind,
+    AnimationGraphPlayback, AnimationGraphRef, AnimationGraphState, AnimationMotion,
+    AnimationParameterKind, AnimationParams,
 };
 use jackdaw_api::op::OperatorCommandsExt as _;
 use jackdaw_api::prelude::*;
@@ -24,6 +25,7 @@ use jackdaw_node_graph::{
     Connection, GraphCanvasWorld, GraphNode, GraphNodeBody, GraphNodeView, GraphSelection,
 };
 
+use crate::blend_edit::{EditBlendPointOp, SetBlendParameterOp};
 use crate::graph_doc::{
     AnimationGraphDoc, GraphAnyStateNode, GraphStateNode, motion_summary, transition_summary,
 };
@@ -31,6 +33,9 @@ use crate::graph_ops::{
     AnimationGraphAddParamOp, AnimationGraphAddStateOp, AnimationGraphRemoveStateOp,
     AnimationGraphSaveOp, AnimationGraphSetEntryOp, AnimationGraphSetParamOp,
     AnimationGraphSetStateOp,
+};
+use jackdaw_feathers::{
+    number_input::ScrubNumberInputValue, options_bar::spawn_scrub_chip, slider_row::FieldKind,
 };
 
 /// Catalog id of the dock window this module builds.
@@ -78,8 +83,8 @@ struct StateNameField(String);
 
 /// The parameter a control writes.
 #[derive(Component)]
-struct ParameterControl {
-    name: String,
+pub(super) struct ParameterControl {
+    pub(super) name: String,
     kind: AnimationParameterKind,
 }
 
@@ -123,11 +128,16 @@ pub fn graph_preview_target(world: &mut World) -> Option<Entity> {
         .resource::<jackdaw_editor_core::selection::Selection>()
         .primary();
     let mut playing = world.query::<(Entity, &AnimationGraphRef)>();
+    choose_preview(playing.iter(world), selected, &path)
+}
+
+pub(super) fn choose_preview<'a>(
+    rigs: impl Iterator<Item = (Entity, &'a AnimationGraphRef)>,
+    selected: Option<Entity>,
+    path: &str,
+) -> Option<Entity> {
     let mut first = None;
-    for (entity, reference) in playing.iter(world) {
-        if reference.path != path {
-            continue;
-        }
+    for (entity, _) in rigs.filter(|(_, r)| r.path == path) {
         if Some(entity) == selected {
             return Some(entity);
         }
@@ -143,20 +153,23 @@ pub fn animation_graph_window_content() -> impl Bundle {
         Node {
             width: percent(100),
             height: percent(100),
+            overflow: Overflow::scroll_y(),
             flex_direction: FlexDirection::Column,
             ..default()
         },
         BackgroundColor(tokens::PANEL_BG),
+        jackdaw_feathers::scroll::scroll_area(),
         children![
             (GraphToolbar, strip_node()),
             (GraphParameterStrip, strip_node()),
             (GraphStateStrip, strip_node()),
+            (crate::pose_editor::Inspector, strip_node()),
             (
                 GraphCanvasHost,
                 Node {
                     width: percent(100),
                     flex_grow: 1.0,
-                    min_height: px(0),
+                    min_height: px(100),
                     ..default()
                 },
             ),
@@ -198,15 +211,35 @@ fn hint(commands: &mut Commands, parent: Entity, text: &str) {
 }
 
 /// Build the canvas into the window body once a graph is open.
+fn toggle_pose_inspector(
+    ws: Res<crate::pose_editor::Workspace>,
+    mut strips: Query<
+        (&mut Node, Has<GraphStateStrip>),
+        Or<(With<GraphStateStrip>, With<crate::pose_editor::Inspector>)>,
+    >,
+) {
+    for (mut node, state) in &mut strips {
+        let display = if state == ws.root.is_none() {
+            Display::Flex
+        } else {
+            Display::None
+        };
+        if node.display != display {
+            node.display = display;
+        }
+    }
+}
 fn build_graph_canvas(
+    workspace: Res<crate::pose_editor::Workspace>,
     mut commands: Commands,
     doc: Res<AnimationGraphDoc>,
     hosts: Query<(Entity, Option<&Children>), With<GraphCanvasHost>>,
     worlds: Query<&GraphCanvasWorld>,
 ) {
-    let showing = worlds.iter().any(|world| Some(world.graph) == doc.graph);
+    let target = workspace.root.or(doc.graph);
+    let showing = worlds.iter().any(|world| Some(world.graph) == target);
     for (host, children) in &hosts {
-        match doc.graph {
+        match target {
             Some(graph) if !showing => {
                 despawn_children(&mut commands, children);
                 let canvas = commands
@@ -329,28 +362,89 @@ fn filled(children: Option<&Children>) -> bool {
 #[derive(PartialEq)]
 struct ParameterSignature {
     path: Option<String>,
-    parameters: Vec<(String, AnimationParameterKind)>,
+    parameters: Vec<(String, AnimationParameterKind, f32, f32, f32, bool)>,
+    target: Option<(Entity, String)>,
 }
 
 fn update_parameter_strip(
     mut commands: Commands,
     doc: Res<AnimationGraphDoc>,
+    selection: Res<jackdaw_editor_core::selection::Selection>,
+    rigs: Query<(Entity, &AnimationGraphRef)>,
+    rig_details: Query<(Option<&Name>, Option<&AnimationParams>)>,
     strips: Query<(Entity, Option<&Children>), With<GraphParameterStrip>>,
     mut last: Local<Option<ParameterSignature>>,
 ) {
+    let target = doc
+        .path
+        .as_deref()
+        .and_then(|path| choose_preview(rigs.iter(), selection.primary(), path));
+    let details = target.and_then(|e| rig_details.get(e).ok());
+    let target_label = target.map(|entity| {
+        let label = details
+            .and_then(|(n, _)| n)
+            .map_or_else(|| format!("{entity:?}"), |n| format!("{n} ({entity:?})"));
+        (entity, label)
+    });
+    if !doc.is_changed()
+        && last.as_ref().is_some_and(|s| s.target == target_label)
+        && strips.iter().all(|(_, kids)| filled(kids))
+    {
+        return;
+    }
     let signature = ParameterSignature {
+        target: target_label,
         path: doc.path.clone(),
         parameters: doc
             .def
             .parameters
             .iter()
-            .map(|parameter| (parameter.name.clone(), parameter.kind))
+            .map(|p| {
+                let mut low = 0.0_f32.min(p.default);
+                let is_layer = doc.def.states.iter().any(|s| {
+                    s.overlay_settings()
+                        .is_some_and(|(_, _, weight)| weight == p.name)
+                });
+                let mut high = if is_layer {
+                    1.0
+                } else {
+                    p.default.abs().max(1.0) * 10.0
+                };
+                for state in &doc.def.states {
+                    if let AnimationMotion::Blend2d {
+                        x_parameter,
+                        y_parameter,
+                        points,
+                    } = &state.motion
+                    {
+                        for point in points {
+                            let coord = if p.name == *x_parameter {
+                                point.position.x
+                            } else if p.name == *y_parameter {
+                                point.position.y
+                            } else {
+                                continue;
+                            };
+                            low = low.min(coord);
+                            high = high.max(coord);
+                        }
+                    }
+                    if let AnimationMotion::Blend1d { parameter, points } = &state.motion
+                        && parameter == &p.name
+                    {
+                        for point in points {
+                            low = low.min(point.threshold);
+                            high = high.max(point.threshold);
+                        }
+                    }
+                }
+                (p.name.clone(), p.kind, p.default, low, high, is_layer)
+            })
             .collect(),
     };
     if last.as_ref() == Some(&signature) && strips.iter().all(|(_, kids)| filled(kids)) {
         return;
     }
-    *last = Some(signature);
 
     for (strip, children) in &strips {
         despawn_children(&mut commands, children);
@@ -365,31 +459,52 @@ fn update_parameter_strip(
             );
             continue;
         }
-        for parameter in &doc.def.parameters {
+        hint(
+            &mut commands,
+            strip,
+            &signature.target.as_ref().map_or_else(
+                || "No preview rig".to_owned(),
+                |(_, name)| format!("Preview: {name}"),
+            ),
+        );
+        if target.is_some() {
+            commands.spawn((
+                GraphWindowPart,
+                FocusPreview,
+                button(ButtonProps::new("Focus").with_size(ButtonSize::MD)),
+                Name::new("Focus preview rig"),
+                ChildOf(strip),
+            ));
+        }
+        for (name, kind, initial, low, high, is_layer) in &signature.parameters {
+            let value = details
+                .and_then(|(_, p)| p)
+                .map(|p| p.float(name))
+                .unwrap_or(*initial);
             let control = ParameterControl {
-                name: parameter.name.clone(),
-                kind: parameter.kind,
+                name: name.clone(),
+                kind: *kind,
             };
-            match parameter.kind {
+            match *kind {
                 AnimationParameterKind::Trigger => {
                     commands.spawn((
                         GraphWindowPart,
-                        button(ButtonProps::new(parameter.name.clone()).with_size(ButtonSize::MD)),
+                        button(ButtonProps::new(name.clone()).with_size(ButtonSize::MD)),
                         ButtonOperatorCall::new(AnimationGraphSetParamOp::ID)
-                            .with_param("name", parameter.name.clone())
+                            .with_param("name", name.clone())
                             .with_param("value", 1.0),
                         ChildOf(strip),
                     ));
                 }
                 AnimationParameterKind::Bool => {
-                    let caption = parameter.name.clone();
+                    let caption = name.clone();
                     let mut checkbox = commands.spawn_scene(bsn! {
                         @FeathersCheckbox {
                             @caption: bsn! { Text(caption) ThemedText }
                         }
                     });
                     checkbox.insert((GraphWindowPart, control, ChildOf(strip)));
-                    if parameter.default != 0.0 {
+                    if value != 0.0 {
                         checkbox.insert(Checked);
                     }
                 }
@@ -407,14 +522,188 @@ fn update_parameter_strip(
                     spawn_slider_row(
                         &mut commands,
                         row,
-                        SliderRowProps::new(
-                            parameter.name.clone(),
-                            parameter.default,
-                            0.0..parameter.default.abs().max(1.0) * 10.0,
-                        ),
+                        SliderRowProps::new(name.clone(), value, *low..*high),
                         control,
                     );
+                    if *is_layer {
+                        let meter = commands
+                            .spawn((
+                                GraphWindowPart,
+                                Node {
+                                    width: px(108),
+                                    height: px(20),
+                                    align_items: AlignItems::Center,
+                                    justify_content: JustifyContent::Center,
+                                    ..default()
+                                },
+                                BackgroundColor(tokens::PANEL_BORDER),
+                                ChildOf(strip),
+                                Pickable::IGNORE,
+                            ))
+                            .id();
+                        let fill = commands
+                            .spawn((
+                                Node {
+                                    position_type: PositionType::Absolute,
+                                    left: px(0),
+                                    bottom: px(0),
+                                    width: px(0),
+                                    height: px(3),
+                                    ..default()
+                                },
+                                BackgroundColor(tokens::ACCENT_BLUE),
+                                ChildOf(meter),
+                                Pickable::IGNORE,
+                            ))
+                            .id();
+                        commands.spawn((
+                            AppliedWeight {
+                                parameter: name.clone(),
+                                meter,
+                                fill,
+                            },
+                            Text::new(""),
+                            TextFont {
+                                font_size: tokens::TEXT_SIZE_SM,
+                                ..default()
+                            },
+                            ChildOf(meter),
+                            Pickable::IGNORE,
+                        ));
+                    }
                 }
+            }
+        }
+    }
+    *last = Some(signature);
+}
+
+#[derive(Component)]
+struct FocusPreview;
+fn focus_preview(
+    ev: On<bevy::ui_widgets::Activate>,
+    buttons: Query<(), With<FocusPreview>>,
+    mut cmds: Commands,
+) {
+    if !buttons.contains(ev.entity) {
+        return;
+    }
+    cmds.queue(|w: &mut World| {
+        if let Some(rig) = graph_preview_target(w) {
+            if w.resource::<jackdaw_editor_core::selection::Selection>()
+                .primary()
+                != Some(rig)
+            {
+                jackdaw_editor_core::selection::select_only(w, rig);
+            }
+            let _ = w
+                .operator("view.frame_selected")
+                .param("fit_animated", true)
+                .call();
+        }
+    });
+}
+
+#[derive(Component)]
+struct AppliedWeight {
+    parameter: String,
+    meter: Entity,
+    fill: Entity,
+}
+fn sync_applied_weight(
+    doc: Res<AnimationGraphDoc>,
+    selection: Res<jackdaw_editor_core::selection::Selection>,
+    rigs: Query<(Entity, &AnimationGraphRef)>,
+    live: Query<(
+        &AnimationGraphPlayback,
+        &jackdaw_animation_runtime::AnimationGraphBound,
+    )>,
+    players: Query<(&AnimationPlayer, &AnimationGraphHandle)>,
+    mut labels: Query<(&AppliedWeight, &mut Text)>,
+    mut nodes: Query<&mut Node>,
+) {
+    if labels.is_empty() {
+        return;
+    }
+    let current = doc
+        .path
+        .as_deref()
+        .and_then(|path| choose_preview(rigs.iter(), selection.primary(), path))
+        .and_then(|rig| live.get(rig).ok());
+    for (m, mut label) in &mut labels {
+        let layer = current.and_then(|(play, bound)| {
+            let (_, _, param) = doc.state(&play.state)?.overlay_settings()?;
+            if param != m.parameter {
+                return None;
+            }
+            let (player, graph) = players.get(bound.player).ok()?;
+            if graph.0 != bound.graph {
+                return None;
+            }
+            Some((
+                bound.overlay_weight(player, &play.state),
+                bound.overlay_diagnostic(&play.state).is_some(),
+            ))
+        });
+        let (value, caption) = match layer {
+            Some((Some(v), _)) => (v, format!("Applied {v:.2}")),
+            Some((None, true)) => (0., "Base only".into()),
+            _ => (0., "".into()),
+        };
+        let display = if caption.is_empty() {
+            Display::None
+        } else {
+            Display::Flex
+        };
+        if let Ok(mut n) = nodes.get_mut(m.meter)
+            && n.display != display
+        {
+            n.display = display;
+        }
+        let width = percent(value * 100.);
+        if let Ok(mut n) = nodes.get_mut(m.fill)
+            && n.width != width
+        {
+            n.width = width;
+        }
+        if label.0 != caption {
+            label.0 = caption;
+        }
+    }
+}
+
+/// A game or preview can change either layered parameter while the dock is open.
+fn sync_layer_sliders(
+    doc: Res<AnimationGraphDoc>,
+    selection: Res<jackdaw_editor_core::selection::Selection>,
+    rigs: Query<(Entity, &AnimationGraphRef)>,
+    playback: Query<(&AnimationParams, &AnimationGraphPlayback)>,
+    controls: Query<(Entity, &ParameterControl, &SliderValue)>,
+    mut commands: Commands,
+) {
+    let Some(path) = doc.path.as_deref() else {
+        return;
+    };
+    let Some(target) = choose_preview(rigs.iter(), selection.primary(), path) else {
+        return;
+    };
+    let Ok((params, playing)) = playback.get(target) else {
+        return;
+    };
+    let Some(state) = doc.state(&playing.state) else {
+        return;
+    };
+    let graph_parameters = matches!(state.motion, AnimationMotion::PoseGraph(_));
+    for (e, control, shown) in &controls {
+        if graph_parameters
+            || state.motion.uses_blend_axis(&control.name)
+            || state
+                .overlay_settings()
+                .is_some_and(|(_, _, weight)| weight == control.name)
+        {
+            let value = params.float(&control.name);
+            if value != shown.0 {
+                commands.entity(e).insert(SliderValue(value));
             }
         }
     }
@@ -472,6 +761,96 @@ fn selected_state(selection: &GraphSelection, nodes: &Query<&GraphStateNode>) ->
         .map(|state| state.0.clone())
 }
 
+#[derive(PartialEq)]
+struct StateStripSignature {
+    path: Option<String>,
+    state: Option<AnimationGraphState>,
+    floats: Vec<String>,
+    library_clip: Option<String>,
+}
+
+#[derive(Component)]
+struct BlendNumberField {
+    stride: bool,
+    state: String,
+    index: usize,
+    saved: f32,
+}
+
+#[derive(Component)]
+struct ContactField {
+    state: String,
+    index: usize,
+    contacts: jackdaw_animation_runtime::graph::GaitContacts,
+    left: bool,
+}
+
+fn commit_contact(
+    change: On<ValueChange<f32>>,
+    fields: Query<&ContactField>,
+    mut commands: Commands,
+) {
+    let Ok(field) = fields.get(change.source) else {
+        return;
+    };
+    let mut contacts = field.contacts;
+    let side = if field.left {
+        &mut contacts.left
+    } else {
+        &mut contacts.right
+    };
+    let old = *side * 100.0;
+    commands
+        .entity(change.source)
+        .insert(ScrubNumberInputValue::F32(if change.is_final {
+            old
+        } else {
+            change.value
+        }));
+    if change.is_final && old != change.value {
+        *side = change.value / 100.0;
+        commands
+            .operator(EditBlendPointOp::ID)
+            .param("name", field.state.clone())
+            .param("index", field.index as i64)
+            .param("action", "contacts")
+            .param("left", f64::from(contacts.left))
+            .param("right", f64::from(contacts.right))
+            .call();
+    }
+}
+
+fn commit_threshold(
+    change: On<ValueChange<f32>>,
+    fields: Query<&BlendNumberField>,
+    mut commands: Commands,
+) {
+    let Ok(field) = fields.get(change.source) else {
+        return;
+    };
+    // Restore the document value until the command accepts the edit. A rejected
+    // duplicate leaves the widget and the undo history where they started.
+    commands
+        .entity(change.source)
+        .insert(ScrubNumberInputValue::F32(if change.is_final {
+            field.saved
+        } else {
+            change.value
+        }));
+    if change.is_final && change.value != field.saved {
+        commands
+            .operator(EditBlendPointOp::ID)
+            .param("name", field.state.clone())
+            .param("action", if field.stride { "stride" } else { "set" })
+            .param("index", field.index as i64)
+            .param(
+                if field.stride { "metres" } else { "threshold" },
+                f64::from(change.value),
+            )
+            .call();
+    }
+}
+
 fn update_state_strip(
     mut commands: Commands,
     doc: Res<AnimationGraphDoc>,
@@ -479,28 +858,34 @@ fn update_state_strip(
     selection: Res<GraphSelection>,
     nodes: Query<&GraphStateNode>,
     strips: Query<(Entity, Option<&Children>), With<GraphStateStrip>>,
-    mut last: Local<Option<(Option<String>, Option<String>)>>,
+    mut last: Local<Option<StateStripSignature>>,
 ) {
+    if !doc.is_changed()
+        && !panel.is_changed()
+        && !selection.is_changed()
+        && strips.iter().all(|(_, kids)| filled(kids))
+    {
+        return;
+    }
     let chosen = selected_state(&selection, &nodes);
-    let shown = chosen
-        .as_ref()
-        .and_then(|name| doc.state(name))
-        .map(|state| {
-            (
-                state.name.clone(),
-                motion_summary(&state.motion),
-                state.looped,
-                state.speed,
-            )
-        });
+    let shown = chosen.as_ref().and_then(|name| doc.state(name));
     let library_clip = match (&panel.file, &panel.clip) {
         (Some(file), Some(clip)) => Some(format!("{file}#{clip}")),
         _ => None,
     };
-    let signature = (
-        shown.as_ref().map(|(name, ..)| name.clone()),
-        library_clip.clone(),
-    );
+    let floats: Vec<_> = doc
+        .def
+        .parameters
+        .iter()
+        .filter(|p| p.kind == AnimationParameterKind::Float)
+        .map(|p| p.name.clone())
+        .collect();
+    let signature = StateStripSignature {
+        path: doc.path.clone(),
+        state: shown.cloned(),
+        floats: floats.clone(),
+        library_clip: library_clip.clone(),
+    };
     if last.as_ref() == Some(&signature) && strips.iter().all(|(_, kids)| filled(kids)) {
         return;
     }
@@ -508,10 +893,38 @@ fn update_state_strip(
 
     for (strip, children) in &strips {
         despawn_children(&mut commands, children);
-        let Some((name, clip, looped, speed)) = shown.clone() else {
+        let Some(state) = shown else {
             hint(&mut commands, strip, "Select a state to edit it.");
             continue;
         };
+        let name = state.name.clone();
+        commands.spawn((
+            button(ButtonProps::new("Edit pose graph").with_size(ButtonSize::MD)),
+            ButtonOperatorCall::new(crate::pose_editor::PoseEditOp::ID)
+                .with_param("state", name.clone()),
+            ChildOf(strip),
+        ));
+        let mut clip = motion_summary(&state.motion);
+        if let Some(layer) = &state.blend_overlay {
+            clip.push_str(&format!(" + {}", layer.clip.clip));
+        }
+        let looped = state.looped;
+        let speed = state.speed;
+        if let AnimationMotion::Blend2d {
+            x_parameter,
+            y_parameter,
+            points,
+        } = &state.motion
+        {
+            crate::triangle_panel::spawn(
+                &mut commands,
+                strip,
+                &name,
+                [x_parameter, y_parameter],
+                points,
+                library_clip.as_deref(),
+            );
+        }
         commands.spawn((
             GraphWindowPart,
             StateNameField(name.clone()),
@@ -529,18 +942,165 @@ fn update_state_strip(
                 .with_param("loop", !looped),
             ChildOf(strip),
         ));
-        if let Some(spec) = library_clip.clone() {
-            let clip = spec
-                .rsplit_once('#')
-                .map_or(spec.clone(), |(_, clip)| clip.to_string());
+        let action_button = |commands: &mut Commands, label: String, call: ButtonOperatorCall| {
             commands.spawn((
                 GraphWindowPart,
-                button(ButtonProps::new(format!("Play {clip}")).with_size(ButtonSize::MD)),
-                ButtonOperatorCall::new(AnimationGraphSetStateOp::ID)
-                    .with_param("name", name.clone())
-                    .with_param("clip", spec),
+                button(ButtonProps::new(label).with_size(ButtonSize::MD)),
+                call.with_param("name", name.clone()),
                 ChildOf(strip),
             ));
+        };
+        crate::overlay_edit::controls(&mut commands, strip, state, library_clip.as_deref());
+        if !matches!(state.motion, AnimationMotion::Blend2d { .. }) {
+            action_button(
+                &mut commands,
+                "2D Blend".into(),
+                ButtonOperatorCall::new(crate::triangle_edit::ConfigureTriangleOp::ID),
+            );
+        }
+        // The overlay slider cannot drive the base. When upgrading a single
+        // layered clip it may be the only float, so offer a fresh speed axis.
+        let mut choices = floats.clone();
+        if let Some((_, _, weight)) = state.overlay_settings() {
+            choices.retain(|axis| axis != weight);
+        }
+        if choices.is_empty() {
+            let mut candidate = "speed".to_string();
+            while doc.def.parameters.iter().any(|p| p.name == candidate) {
+                candidate.push('_');
+            }
+            choices.push(candidate);
+        }
+        for parameter in choices {
+            if matches!(&state.motion, AnimationMotion::Blend1d {parameter: active,..} if active == &parameter)
+            {
+                continue;
+            }
+            action_button(
+                &mut commands,
+                format!("1D Blend · {parameter}"),
+                ButtonOperatorCall::new(SetBlendParameterOp::ID).with_param("parameter", parameter),
+            );
+        }
+        if let AnimationMotion::Blend1d { points, .. } = &state.motion {
+            for (index, point) in points.iter().enumerate() {
+                spawn_scrub_chip(
+                    &mut commands,
+                    strip,
+                    &point.clip.clip,
+                    &format!("Threshold for {}#{}", point.clip.source, point.clip.clip),
+                    point.threshold,
+                    point.threshold.min(-10.0)..point.threshold.max(10.0),
+                    FieldKind::Continuous,
+                    BlendNumberField {
+                        stride: false,
+                        state: name.clone(),
+                        index,
+                        saved: point.threshold,
+                    },
+                );
+                let configure =
+                    ButtonOperatorCall::new(EditBlendPointOp::ID).with_param("index", index as i64);
+                if let Some(contacts) = point.contacts {
+                    spawn_scrub_chip(
+                        &mut commands,
+                        strip,
+                        "Stride m",
+                        "Metres per full stride. Set on each gait clip to use the blend parameter as ground speed (m/s). Zero uses clip timing.",
+                        point.stride_metres,
+                        0.0..point.stride_metres.max(10.0),
+                        FieldKind::Continuous,
+                        BlendNumberField {
+                            stride: true,
+                            state: name.clone(),
+                            index,
+                            saved: point.stride_metres,
+                        },
+                    );
+                    for (left, label, value) in [
+                        (true, "Left %", contacts.left),
+                        (false, "Right %", contacts.right),
+                    ] {
+                        spawn_scrub_chip(
+                            &mut commands,
+                            strip,
+                            label,
+                            "Foot contact within the clip cycle (%)",
+                            100.0 * value,
+                            0.0..99.99,
+                            FieldKind::Continuous,
+                            ContactField {
+                                state: name.clone(),
+                                index,
+                                contacts,
+                                left,
+                            },
+                        );
+                    }
+                    action_button(
+                        &mut commands,
+                        format!("Unlink {} gait", point.clip.clip),
+                        configure.with_param("action", "clear_contacts"),
+                    );
+                } else {
+                    action_button(
+                        &mut commands,
+                        format!("Sync {} gait", point.clip.clip),
+                        configure
+                            .with_param("action", "contacts")
+                            .with_param("left", 0.0_f64)
+                            .with_param("right", 0.5_f64),
+                    );
+                }
+                action_button(
+                    &mut commands,
+                    format!("Remove {}", point.clip.clip),
+                    ButtonOperatorCall::new(EditBlendPointOp::ID)
+                        .with_param("action", "remove")
+                        .with_param("index", index as i64),
+                );
+            }
+            if let Some(spec) = &library_clip {
+                action_button(
+                    &mut commands,
+                    format!("Add {}", panel.clip.as_deref().unwrap_or("clip")),
+                    ButtonOperatorCall::new(EditBlendPointOp::ID)
+                        .with_param("action", "add")
+                        .with_param("clip", spec.clone()),
+                );
+            } else {
+                hint(
+                    &mut commands,
+                    strip,
+                    "Select a Library clip to add a blend point.",
+                );
+            }
+            if let Some(clip) = points.first().map(|p| &p.clip) {
+                action_button(
+                    &mut commands,
+                    format!("Switch to single clip: {}", clip.clip),
+                    ButtonOperatorCall::new(AnimationGraphSetStateOp::ID)
+                        .with_param("clip", format!("{}#{}", clip.source, clip.clip)),
+                );
+            }
+        } else if let AnimationMotion::Blend2d { points, .. } = &state.motion {
+            if let Some(p) = points.first() {
+                action_button(
+                    &mut commands,
+                    format!("Switch to single clip: {}", p.clip.clip),
+                    ButtonOperatorCall::new(AnimationGraphSetStateOp::ID)
+                        .with_param("clip", format!("{}#{}", p.clip.source, p.clip.clip)),
+                );
+            }
+        } else if matches!(state.motion, AnimationMotion::Clip(_))
+            && let Some(spec) = &library_clip
+        {
+            action_button(
+                &mut commands,
+                format!("Play {}", panel.clip.as_deref().unwrap_or("clip")),
+                ButtonOperatorCall::new(AnimationGraphSetStateOp::ID)
+                    .with_param("clip", spec.clone()),
+            );
         }
         commands.spawn((
             GraphWindowPart,
@@ -759,19 +1319,29 @@ fn drop_orphaned_window_parts(
 }
 
 pub(super) fn plugin(app: &mut App) {
+    app.add_observer(focus_preview);
+    crate::pose_editor::plugin(app);
+    crate::overlay_edit::plugin(app);
+    crate::triangle_panel::plugin(app);
     app.init_resource::<AnimationGraphDoc>()
         .add_systems(Startup, crate::graph_doc::register_graph_node_types)
         .add_observer(on_parameter_toggle)
         .add_observer(on_parameter_slide)
+        .add_observer(commit_threshold)
+        .add_observer(commit_contact)
         .add_observer(on_state_name_commit)
         .add_systems(
             Update,
             (
                 crate::graph_doc::read_canvas_back,
                 crate::graph_doc::reconcile_canvas,
+                crate::pose_editor::sync,
+                toggle_pose_inspector,
                 build_graph_canvas,
                 update_graph_toolbar,
                 update_parameter_strip,
+                sync_applied_weight.after(jackdaw_animation_runtime::AnimationSetSystems),
+                sync_layer_sliders.after(jackdaw_animation_runtime::AnimationSetSystems),
                 update_state_strip,
                 fill_state_node_bodies,
                 update_transition_labels,

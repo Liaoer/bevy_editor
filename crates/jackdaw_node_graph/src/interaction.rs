@@ -190,6 +190,16 @@ pub fn on_node_drag_end(
     // this command (positions are already written), but tracks the new state
     // for redo.
     commands.queue(move |world: &mut World| {
+        if let Some(graph) = world.get::<ChildOf>(moves[0].0).map(ChildOf::parent)
+            && let Some(&crate::GraphEditDelegate(edit)) = world.get(graph)
+        {
+            edit(
+                world,
+                graph,
+                crate::CanvasEdit::Move(moves.into_iter().map(|(e, _, p)| (e, p)).collect()),
+            );
+            return;
+        }
         let cmd = Box::new(MoveGraphNodesCmd { moves });
         let mut history = world
             .remove_resource::<CommandHistory>()
@@ -324,6 +334,19 @@ pub fn on_terminal_drag_end(
     let target_terminal_idx = target.terminal;
 
     commands.queue(move |world: &mut World| {
+        if let Some(&crate::GraphEditDelegate(edit)) = world.get(graph) {
+            edit(
+                world,
+                graph,
+                crate::CanvasEdit::Connect(
+                    source_node,
+                    source_terminal_idx,
+                    target_node,
+                    target_terminal_idx,
+                ),
+            );
+            return;
+        }
         let cmd = Box::new(CreateConnectionCmd::new(
             graph,
             source_node,
@@ -394,6 +417,15 @@ pub fn on_terminal_right_click(
     event.propagate(false);
 
     commands.queue(move |world: &mut World| {
+        let graph = targets[0].1;
+        if let Some(&crate::GraphEditDelegate(edit)) = world.get(graph) {
+            edit(
+                world,
+                graph,
+                crate::CanvasEdit::Disconnect(targets.into_iter().map(|(e, _)| e).collect()),
+            );
+            return;
+        }
         let mut history = world
             .remove_resource::<jackdaw_commands::CommandHistory>()
             .unwrap_or_default();
@@ -441,6 +473,10 @@ pub fn handle_delete_key(
     let entities = selection.entities.clone();
 
     commands.queue(move |world: &mut World| {
+        if let Some(&crate::GraphEditDelegate(edit)) = world.get(graph) {
+            edit(world, graph, crate::CanvasEdit::Delete(entities));
+            return;
+        }
         let cmd = Box::new(RemoveGraphNodesCmd::new(graph, entities));
         let mut history = world
             .remove_resource::<CommandHistory>()

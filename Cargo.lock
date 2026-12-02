@@ -4272,6 +4272,7 @@ dependencies = [
  "bevy",
  "jackdaw_bsn",
  "serde",
+ "spade",
  "tempfile",
 ]
 

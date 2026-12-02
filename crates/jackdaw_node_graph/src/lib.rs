@@ -35,12 +35,12 @@ pub use commands::{
 pub use connection::{GhostConnection, PendingRemove, TerminalAnchor, update_connection_endpoints};
 pub use gesture::{ConnectionAnchor, GraphGesture};
 pub use graph::{
-    Connection, GraphCanvasView, GraphNode, GraphNodeSelected, NodeGraph, Terminal,
+    CanvasEdit, GraphEditDelegate, InstanceDescriptor, Connection, GraphCanvasView, GraphNode, GraphNodeSelected, NodeGraph, Terminal,
     TerminalDirection,
 };
 pub use materials::ConnectionMaterial;
 pub use node_widget::{GraphNodeBody, GraphNodeView, body_label, node};
-pub use registry::{NodeTypeDescriptor, NodeTypeRegistry, TerminalDescriptor};
+pub use registry::{NodePalette, NodeTypeDescriptor, NodeTypeRegistry, TerminalDescriptor};
 pub use selection::GraphSelection;
 pub use sync::CanvasWorldIndex;
 

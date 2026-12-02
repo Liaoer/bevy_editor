@@ -306,7 +306,8 @@ fn ask_one_file(scan: &mut LibraryScan, library: &mut AnimationLibrary) {
 }
 
 /// The clips a file on disk lists; none when it cannot be read.
-fn read_clips(file: &Path) -> Vec<LibraryClip> {
+/// Read the named clips from a glTF source when its library index is not ready.
+pub fn read_clips(file: &Path) -> Vec<LibraryClip> {
     std::fs::read(file)
         .map(|bytes| clips_in_gltf(&bytes))
         .unwrap_or_default()

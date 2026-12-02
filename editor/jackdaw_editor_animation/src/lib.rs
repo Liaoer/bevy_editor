@@ -7,18 +7,24 @@
 //! Add [`AnimationEditorPlugin`] after the editor's own plugins.
 
 pub mod anim_diamond;
+mod blend_edit;
 pub mod graph_card;
 pub mod graph_doc;
 pub mod graph_ops;
 pub mod graph_window;
 pub mod keyframe_ops;
 pub mod markers;
+mod overlay_edit;
 pub mod panel;
+mod pose_editor;
 pub mod preview;
 pub mod timeline_glue;
 pub mod timeline_ops;
+mod triangle_edit;
+mod triangle_panel;
 
 pub use graph_doc::AnimationGraphDoc;
+pub use pose_editor::PoseNodeId;
 pub use graph_window::{GRAPH_WINDOW_ID, animation_graph_window_content};
 pub use jackdaw_editor_core::animation_mode::{
     ANIMATION_EDITOR_EXTENSION_ID, AnimationLibrary, LibraryClip, LibraryDemand, LibraryFile,
@@ -233,6 +239,7 @@ impl JackdawExtension for AnimationGraphExtension {
     }
 
     fn register(&self, ctx: &mut ExtensionContext) {
+        ctx.register_operator::<pose_editor::PoseEditOp>();
         ctx.register_window(
             WindowDescriptor::new(GRAPH_WINDOW_ID)
                 .with_name("Graph")

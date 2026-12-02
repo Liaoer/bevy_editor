@@ -18,7 +18,13 @@ use crate::graph_doc::{
 use crate::graph_window::graph_preview_target;
 
 pub(crate) fn add_to_extension(ctx: &mut ExtensionContext) {
-    ctx.register_operator::<AnimationGraphNewOp>()
+    ctx.register_operator::<crate::overlay_edit::ConfigureOverlayOp>()
+        .register_operator::<crate::triangle_edit::ConfigureTriangleOp>()
+        .register_operator::<crate::triangle_edit::EditTriangleSampleOp>()
+        .register_operator::<crate::triangle_edit::PreviewTriangleOp>()
+        .register_operator::<crate::blend_edit::SetBlendParameterOp>()
+        .register_operator::<crate::blend_edit::EditBlendPointOp>()
+        .register_operator::<AnimationGraphNewOp>()
         .register_operator::<AnimationGraphOpenOp>()
         .register_operator::<AnimationGraphSaveOp>()
         .register_operator::<AnimationGraphAddStateOp>()
@@ -159,14 +165,20 @@ pub(crate) fn animation_graph_add_state(
             None => AnimationMotion::default(),
         };
         let named = wanted.clone().unwrap_or_else(|| match &motion {
-            AnimationMotion::Clip(clip) => clip.clip.clone(),
+            AnimationMotion::PoseGraph(name)=>name.clone(),
+            AnimationMotion::Clip(clip) | AnimationMotion::SubtreeOverride { base: clip, .. } => {
+                clip.clip.clone()
+            }
             AnimationMotion::Blend1d { parameter, .. } => parameter.clone(),
+            AnimationMotion::Blend2d { .. } => "Blend 2D".to_string(),
         });
         let doc = world.resource::<AnimationGraphDoc>();
         let name = doc.unused_state_name(&named);
         let position = doc.free_position();
         commit_graph_edit(world, "Add state", |def| {
             def.states.push(AnimationGraphState {
+                foot_lock: None,
+                blend_overlay: None,
                 name: name.clone(),
                 motion,
                 looped,
@@ -235,6 +247,7 @@ pub(crate) fn animation_graph_set_state(
                 return;
             };
             if let Some(motion) = motion {
+                state.blend_overlay = None;
                 state.motion = motion;
             }
             if let Some(looped) = looped {

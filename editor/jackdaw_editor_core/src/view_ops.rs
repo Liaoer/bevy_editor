@@ -545,26 +545,28 @@ pub(crate) fn view_toggle_persp_ortho(
     label = "Frame Selected",
     description = "Center the active viewport on the selection.",
     is_available = frame_selected_available,
+    params(fit_animated(bool, doc = "Frame the current animated pose.")),
 )]
 pub(crate) fn view_frame_selected(
-    _: In<OperatorParameters>,
+    params: In<OperatorParameters>,
     active: Res<ActiveViewport>,
     selection: Res<Selection>,
     selected_transforms: Query<&GlobalTransform, With<Selected>>,
     children: Query<&Children>,
     bounded: Query<(&GlobalTransform, &Aabb), Without<crate::ViewDependentBounds>>,
     camera_entities: Query<Entity, With<MainViewportCamera>>,
-    mut cameras: Query<&mut Transform, With<MainViewportCamera>>,
+    animated: Query<&GlobalTransform, With<bevy::animation::AnimatedBy>>,
+    mut cameras: Query<(&mut Transform, &mut Projection), With<MainViewportCamera>>,
     mut commands: Commands,
 ) -> Option<OperatorResult> {
     let camera_entity = resolve_frame_camera(&active, &camera_entities)?;
     let primary = selection.primary()?;
     let global_tf = selected_transforms.get(primary).ok()?;
-    let mut transform = cameras.get_mut(camera_entity).ok()?;
+    let (mut transform, mut projection) = cameras.get_mut(camera_entity).ok()?;
 
     // The room the selection occupies when the renderer has bounds for it; otherwise its
     // transform, which is all a light or an empty has.
-    let (target, dist) = match world_bounds(primary, &children, &bounded) {
+    let (mut target, mut dist) = match world_bounds(primary, &children, &bounded) {
         Some((min, max)) => (
             (min + max) * 0.5,
             (((max - min).length() * 0.5) * FRAME_MARGIN).max(FRAME_SELECTED_MIN_DIST),
@@ -577,6 +579,37 @@ pub(crate) fn view_frame_selected(
             )
         }
     };
+    if params.as_bool("fit_animated") == Some(true) {
+        let mut lo = Vec3::splat(f32::INFINITY);
+        let mut hi = Vec3::splat(f32::NEG_INFINITY);
+        for point in children
+            .iter_descendants(primary)
+            .filter_map(|e| animated.get(e).ok())
+            .map(GlobalTransform::translation)
+            .filter(|p| p.is_finite())
+        {
+            lo = lo.min(point);
+            hi = hi.max(point);
+        }
+        let radius = lo.distance(hi) * 0.5 * 1.2;
+        if radius.is_finite() && radius > 0.001 {
+            target = (lo + hi) * 0.5;
+            match &mut *projection {
+                Projection::Perspective(lens) => {
+                    let half = 0.5 * lens.fov;
+                    let angle = half.min((half.tan() * lens.aspect_ratio).atan());
+                    dist = (radius / angle.sin()).max(radius + lens.near);
+                }
+                Projection::Orthographic(lens) => {
+                    let extent = lens.area.size().min_element();
+                    if extent > 0. {
+                        lens.scale *= 2. * radius / extent;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     let forward = transform.forward().as_vec3();
     transform.translation = target - forward * dist;
     *transform = transform.looking_at(target, Vec3::Y);

@@ -82,6 +82,7 @@ pub fn spawn_node_ui_for_new_graph_nodes(
     views: Query<&GraphNodeView>,
     index: Res<CanvasWorldIndex>,
     registry: Res<NodeTypeRegistry>,
+    descriptors: Query<&crate::InstanceDescriptor>,
     mut commands: Commands,
 ) {
     // Path A: a new GraphNode appeared (common authoring case).
@@ -96,7 +97,12 @@ pub fn spawn_node_ui_for_new_graph_nodes(
         let Some(&world_entity) = index.graph_to_world.get(&graph) else {
             continue;
         };
-        let Some(descriptor) = registry.get(&graph_node.node_type) else {
+        let Some(descriptor) = descriptors
+            .get(data_entity)
+            .ok()
+            .map(|d| &d.0)
+            .or_else(|| registry.get(&graph_node.node_type))
+        else {
             warn!(
                 "sync: no NodeTypeDescriptor for '{}', skipping UI spawn",
                 graph_node.node_type
@@ -123,7 +129,12 @@ pub fn spawn_node_ui_for_new_graph_nodes(
             if views.iter().any(|v| v.0 == data_entity) {
                 continue;
             }
-            let Some(descriptor) = registry.get(&graph_node.node_type) else {
+            let Some(descriptor) = descriptors
+                .get(data_entity)
+                .ok()
+                .map(|d| &d.0)
+                .or_else(|| registry.get(&graph_node.node_type))
+            else {
                 continue;
             };
             commands

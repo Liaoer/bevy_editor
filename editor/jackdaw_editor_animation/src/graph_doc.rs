@@ -232,6 +232,14 @@ pub fn read_graph_file(world: &World, path: &str) -> Option<AnimationGraphDef> {
 
 /// Write the open graph back to its file.
 pub fn write_graph_file(world: &mut World) -> Option<PathBuf> {
+    let def = &world.resource::<AnimationGraphDoc>().def;
+    if let Err(reason) = def
+        .validate_pose_graphs()
+        .and_then(|_| def.validate_pose_providers(world.resource()))
+    {
+        jackdaw_editor_core::status_bar::notify_error(world, reason);
+        return None;
+    }
     let path = world.resource::<AnimationGraphDoc>().path.clone()?;
     let file = graph_file_path(world.get_resource::<ProjectRoot>()?, &path)?;
     let text = {
@@ -899,8 +907,17 @@ pub(super) fn register_graph_node_types(
 /// What a state's node says about the clip it plays.
 pub fn motion_summary(motion: &AnimationMotion) -> String {
     match motion {
+        AnimationMotion::PoseGraph(name) => format!("Pose graph {name}"),
+        AnimationMotion::SubtreeOverride { base, overlay, .. } => {
+            format!("{} + {}", base.clip, overlay.clip)
+        }
         AnimationMotion::Clip(clip) if clip.clip.is_empty() => "no clip".to_string(),
         AnimationMotion::Clip(clip) => clip.clip.clone(),
+        AnimationMotion::Blend2d {
+            x_parameter,
+            y_parameter,
+            ..
+        } => format!("2D blend on {x_parameter}, {y_parameter}"),
         AnimationMotion::Blend1d { parameter, points } => {
             format!("blend on {parameter}, {} clips", points.len())
         }

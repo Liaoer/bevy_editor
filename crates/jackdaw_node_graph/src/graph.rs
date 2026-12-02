@@ -118,3 +118,25 @@ pub const MIN_ZOOM: f32 = 0.25;
 
 /// Maximum allowed canvas zoom.
 pub const MAX_ZOOM: f32 = 4.0;
+
+/// Optional document-owned edit routing. A canvas projecting an asset can
+/// commit the edit using stable asset IDs and its own undo command.
+#[derive(Component, Clone, Copy)]
+pub struct GraphEditDelegate(pub fn(&mut World, Entity, CanvasEdit));
+
+/// An interaction on entities in a single canvas.
+pub enum CanvasEdit {
+    /// Create a registered node type at a canvas position.
+    Add(String, Vec2),
+    /// Commit final drag positions.
+    Move(Vec<(Entity, Vec2)>),
+    /// Connect two ports, specified as source, output, destination, input.
+    Connect(Entity, u32, Entity, u32),
+    /// Disconnect these wire entities as one edit.
+    Disconnect(Vec<Entity>),
+    /// Delete nodes and their incident wires.
+    Delete(Vec<Entity>),
+}
+/// Per-instance port schema for nodes with authored inputs, such as blend samples.
+#[derive(Component)]
+pub struct InstanceDescriptor(pub crate::NodeTypeDescriptor);

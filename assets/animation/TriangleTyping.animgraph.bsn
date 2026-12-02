@@ -1,0 +1,34 @@
+jackdaw_animation_runtime::graph::AnimationGraphDef {
+    entry: "Pose",
+    parameters: [
+        jackdaw_animation_runtime::graph::AnimationParameterDef { name: "walk" },
+        jackdaw_animation_runtime::graph::AnimationParameterDef { name: "dance" },
+        jackdaw_animation_runtime::graph::AnimationParameterDef { name: "upper_weight", default: 0.5 },
+    ],
+    states: [jackdaw_animation_runtime::graph::AnimationGraphState {
+        name: "Pose",
+        blend_overlay: Some(jackdaw_animation_runtime::graph::BlendOverlay {
+            clip: jackdaw_animation_runtime::graph::AnimationClipRef { source: "jan/jan.gltf", clip: "typing" },
+            subtree: "mixamorig:Hips/mixamorig:Spine",
+            weight_parameter: "upper_weight",
+        }),
+        motion: jackdaw_animation_runtime::graph::AnimationMotion::Blend2d {
+            x_parameter: "walk",
+            y_parameter: "dance",
+            points: [
+                jackdaw_animation_runtime::graph::BlendPoint2d {
+                    position: glam::Vec2 { x: 0.0, y: 0.0 },
+                    clip: jackdaw_animation_runtime::graph::AnimationClipRef { source: "jan/jan.gltf", clip: "idle" },
+                },
+                jackdaw_animation_runtime::graph::BlendPoint2d {
+                    position: glam::Vec2 { x: 1.0, y: 0.0 },
+                    clip: jackdaw_animation_runtime::graph::AnimationClipRef { source: "jan/jan.gltf", clip: "walk" },
+                },
+                jackdaw_animation_runtime::graph::BlendPoint2d {
+                    position: glam::Vec2 { x: 0.0, y: 1.0 },
+                    clip: jackdaw_animation_runtime::graph::AnimationClipRef { source: "jan/jan.gltf", clip: "dance" },
+                },
+            ],
+        },
+    }],
+}

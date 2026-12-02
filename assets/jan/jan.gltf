@@ -8352,7 +8352,7 @@
 					"output":555
 				},
 				{
-					"input":389,
+					"input":931,
 					"interpolation":"LINEAR",
 					"output":556
 				},
@@ -8367,7 +8367,7 @@
 					"output":558
 				},
 				{
-					"input":389,
+					"input":931,
 					"interpolation":"LINEAR",
 					"output":559
 				},
@@ -8382,7 +8382,7 @@
 					"output":561
 				},
 				{
-					"input":389,
+					"input":931,
 					"interpolation":"LINEAR",
 					"output":562
 				},
@@ -8397,7 +8397,7 @@
 					"output":564
 				},
 				{
-					"input":389,
+					"input":931,
 					"interpolation":"LINEAR",
 					"output":565
 				},
@@ -18901,6 +18901,18 @@
 			"componentType":5126,
 			"count":2,
 			"type":"VEC3"
+		},
+		{
+			"bufferView":931,
+			"componentType":5126,
+			"count":20,
+			"type":"SCALAR",
+			"min":[
+				0.0
+			],
+			"max":[
+				0.6666666865348816
+			]
 		}
 	],
 	"bufferViews":[
@@ -23565,6 +23577,11 @@
 			"buffer":0,
 			"byteLength":24,
 			"byteOffset":1440504
+		},
+		{
+			"buffer":1,
+			"byteOffset":0,
+			"byteLength":80
 		}
 	],
 	"samplers":[
@@ -23577,6 +23594,10 @@
 		{
 			"byteLength":1440528,
 			"uri":"jan.bin"
+		},
+		{
+			"byteLength":80,
+			"uri":"data:application/octet-stream;base64,AAAAAImIiD3NzMw9iYgIPquqKj7NzEw+7+5uPomIiD6amZk+q6qqPry7uz7NzMw+3t3dPu/u7j4AAAA/iYgIPxERET+amRk/IiIiP6uqKj8="
 		}
 	]
 }

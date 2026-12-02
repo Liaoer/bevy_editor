@@ -250,6 +250,18 @@ fn a_parameter_written_in_the_window_reaches_the_rig_being_previewed() {
             },
         ))
         .id();
+    let other = app
+        .world_mut()
+        .spawn((
+            Name::new("Other rig"),
+            AnimationGraphRef {
+                path: "animation/locomotion.animgraph.bsn".into(),
+                ..default()
+            },
+            AnimationParams::default(),
+        ))
+        .id();
+    jackdaw_api_internal::selection::select_only(app.world_mut(), rig);
     app.update();
 
     call(
@@ -266,6 +278,13 @@ fn a_parameter_written_in_the_window_reaches_the_rig_being_previewed() {
         .get::<AnimationParams>(rig)
         .expect("the preview target was written");
     assert_eq!(written.float("speed"), 4.0);
+    assert_eq!(
+        app.world()
+            .get::<AnimationParams>(other)
+            .unwrap()
+            .float("speed"),
+        0.0
+    );
 }
 
 #[test]
@@ -333,3 +352,523 @@ fn a_graph_opened_from_its_binary_file_is_saved_back_as_binary() {
     let text = jackdaw_bsn::read_document_text(&binary_file).expect("the graph reads back");
     parse_animation_graph(&text, &registry).expect("the graph reads back as a definition");
 }
+
+#[test]
+fn blend_points_round_trip_and_undo_one_threshold_change() {
+    let (mut app, project) = editor_in_a_fresh_project();
+    author_a_locomotion_graph(&mut app);
+    let state = ("name", PropertyValue::from("idle"));
+    call(
+        &mut app,
+        "animation.graph.set_state",
+        &[state.clone(), ("clip", "jan/jan.gltf#idle".into())],
+    );
+    call(
+        &mut app,
+        "animation.graph.set_blend_parameter",
+        &[state.clone(), ("parameter", "speed".into())],
+    );
+    let edit = "animation.graph.edit_blend_point";
+    for (i, clip, threshold) in [
+        (1_i64, "jan/jan.gltf#walk", 1.5),
+        (2, "jan/jan.gltf#run", 6.0),
+    ] {
+        call(
+            &mut app,
+            edit,
+            &[
+                state.clone(),
+                ("action", "add".into()),
+                ("clip", clip.into()),
+            ],
+        );
+        call(
+            &mut app,
+            edit,
+            &[
+                state.clone(),
+                ("action", "set".into()),
+                ("index", i.into()),
+                ("threshold", PropertyValue::Float(threshold)),
+            ],
+        );
+    }
+    for value in [2.0, 6.0] {
+        call(
+            &mut app,
+            edit,
+            &[
+                state.clone(),
+                ("action", "set".into()),
+                ("index", 1_i64.into()),
+                ("threshold", PropertyValue::Float(value)),
+            ],
+        );
+    }
+    call(&mut app, "history.undo", &[]);
+    call(
+        &mut app,
+        edit,
+        &[state, ("action", "remove".into()), ("index", 2_i64.into())],
+    );
+    call(&mut app, "history.undo", &[]);
+    call(&mut app, "animation.graph.save", &[]);
+    let def = saved_graph(&app, &project);
+    let AnimationMotion::Blend1d { parameter, points } = &def.states[0].motion else {
+        panic!("expected a blend")
+    };
+    assert_eq!(parameter, "speed");
+    assert!(points.iter().all(|p| p.clip.source == "jan/jan.gltf"));
+    assert_eq!(
+        points
+            .iter()
+            .map(|p| (p.clip.clip.as_str(), p.threshold))
+            .collect::<Vec<_>>(),
+        [("idle", 0.0), ("walk", 1.5), ("run", 6.0)]
+    );
+    call(
+        &mut app,
+        "animation.graph.open",
+        &[("path", "animation/locomotion.animgraph.bsn".into())],
+    );
+    assert_eq!(
+        app.world().resource::<AnimationGraphDoc>().def.states[0].motion,
+        def.states[0].motion
+    );
+}
+
+#[test]
+fn jan_preview_and_game_parameters_drive_the_same_walk_run_pose() {
+    use bevy::animation::graph::{AnimationGraph, AnimationNodeType};
+    use bevy::world_serialization::WorldAssetRoot;
+    use jackdaw_animation_runtime::{
+        AnimationGraphAsset, AnimationGraphBound, AnimationGraphSource,
+    };
+    let (mut app, project) = editor_in_a_fresh_project();
+    util::fixed_frame_clock(&mut app);
+    call(
+        &mut app,
+        "animation.graph.new",
+        &[("name", "locomotion".into())],
+    );
+    let state = ("name", PropertyValue::from("move"));
+    call(
+        &mut app,
+        "animation.graph.add_state",
+        &[state.clone(), ("clip", "jan/jan.gltf#idle".into())],
+    );
+    // Activate the control built by the Graph window on the selected state.
+    app.world_mut()
+        .spawn(jackdaw_editor_animation::animation_graph_window_content());
+    let node = app
+        .world_mut()
+        .query_filtered::<Entity, With<jackdaw_editor_animation::graph_doc::GraphStateNode>>()
+        .single(app.world())
+        .unwrap();
+    app.world_mut()
+        .resource_mut::<jackdaw_node_graph::GraphSelection>()
+        .entities = vec![node];
+    app.update();
+    let button = app
+        .world_mut()
+        .query::<(Entity, &jackdaw_feathers::button::ButtonOperatorCall)>()
+        .iter(app.world())
+        .find(|(_, b)| b.id == "animation.graph.set_blend_parameter")
+        .expect("Graph has a blend control")
+        .0;
+    app.world_mut()
+        .trigger(bevy::ui_widgets::Activate { entity: button });
+    app.update();
+    app.update();
+    for (clip, threshold) in [("walk", 1.5_f32), ("run", 6.0)] {
+        let mut panel = app
+            .world_mut()
+            .resource_mut::<jackdaw_editor_animation::AnimationPanelState>();
+        panel.file = Some("jan/jan.gltf".into());
+        panel.clip = Some(clip.into());
+        app.update();
+        let add = app
+            .world_mut()
+            .query::<(Entity, &jackdaw_feathers::button::ButtonOperatorCall)>()
+            .iter(app.world())
+            .find(|(_, b)| {
+                b.id == "animation.graph.edit_blend_point"
+                    && b.params
+                        .iter()
+                        .any(|(k, v)| k == "action" && v == &PropertyValue::from("add"))
+            })
+            .expect("Add Library clip control")
+            .0;
+        app.world_mut()
+            .trigger(bevy::ui_widgets::Activate { entity: add });
+        app.update();
+        app.update();
+        let field = app.world_mut().query_filtered::<(Entity,&ChildOf), With<jackdaw_feathers::number_input::ScrubNumberInputValue>>().iter(app.world())
+            .find(|(_,parent)| app.world().get::<Children>(parent.parent()).is_some_and(|children| children.iter().any(|e| app.world().get::<Text>(e).is_some_and(|t| t.0 == clip))))
+            .expect("threshold control labelled with its clip").0;
+        for is_final in [false, true] {
+            app.world_mut().trigger(bevy::ui_widgets::ValueChange {
+                source: field,
+                value: threshold,
+                is_final,
+            });
+            app.update();
+            let AnimationMotion::Blend1d { points, .. } = &app
+                .world()
+                .resource::<AnimationGraphDoc>()
+                .state("move")
+                .unwrap()
+                .motion
+            else {
+                panic!("expected 1D blend")
+            };
+            assert_eq!(
+                points.last().unwrap().threshold == threshold,
+                is_final,
+                "only release commits a scrub"
+            );
+        }
+    }
+    call(&mut app, "animation.graph.save", &[]);
+    let disk = saved_graph(&app, &project);
+    let scene = util::jan_scene(&mut app);
+    let graph = app
+        .world_mut()
+        .resource_mut::<Assets<AnimationGraphAsset>>()
+        .add(AnimationGraphAsset { def: disk });
+    let mut spawn = |label| {
+        app.world_mut()
+            .spawn((
+                Name::new(label),
+                WorldAssetRoot(scene.clone()),
+                Transform::default(),
+                AnimationGraphRef {
+                    path: "animation/locomotion.animgraph.bsn".into(),
+                    ..default()
+                },
+                AnimationGraphSource(graph.clone()),
+            ))
+            .id()
+    };
+    let preview = spawn("Preview Jan");
+    let game = spawn("Game Jan");
+    util::wait_for_jan_rigs(&mut app, &[preview, game], std::time::Duration::from_secs(15));
+    jackdaw_editor_core::selection::select_only(app.world_mut(), preview);
+    let gltf = app
+        .world()
+        .resource::<AssetServer>()
+        .load::<bevy::gltf::Gltf>("jan/jan.gltf");
+    let [walk, run] = ["walk", "run"].map(|name| {
+        app.world()
+            .resource::<Assets<bevy::gltf::Gltf>>()
+            .get(&gltf)
+            .unwrap()
+            .named_animations[name]
+            .clone()
+    });
+    let mut previous = None;
+    for (speed, walk_weight) in [(1.5_f32, 1.0_f32), (3.75, 0.5), (6.0, 0.0)] {
+        call(
+            &mut app,
+            "animation.graph.set_param",
+            &[("name", "speed".into()), ("value", f64::from(speed).into())],
+        );
+        app.world_mut()
+            .get_mut::<AnimationParams>(game)
+            .unwrap()
+            .set_float("speed", speed);
+        // Apply both parameter writes before sampling their players at a common time.
+        app.update();
+        for rig in [preview, game] {
+            let player = app.world().get::<AnimationGraphBound>(rig).unwrap().player;
+            for (_, clip) in app
+                .world_mut()
+                .get_mut::<AnimationPlayer>(player)
+                .unwrap()
+                .playing_animations_mut()
+            {
+                clip.seek_to(0.2);
+            }
+        }
+        app.update();
+        let [a,b] = [preview,game].map(|rig| {
+            let w = app.world();
+            let bound = w.get::<AnimationGraphBound>(rig).unwrap();
+            let graph = w.resource::<Assets<AnimationGraph>>().get(&bound.graph).unwrap();
+            let player = w.get::<AnimationPlayer>(bound.player).unwrap();
+            for (handle, expected) in [(&walk,walk_weight),(&run,1.0-walk_weight)] {
+                let node = graph.nodes().find(|&n| matches!(&graph[n].node_type, AnimationNodeType::Clip(h) if h == handle)).unwrap();
+                assert!((player.animation(node).unwrap().weight()-expected).abs() < 0.0001);
+            }
+            let mut todo = vec![rig];
+            loop {
+                let e = todo.pop().expect("Jan's left thigh");
+                if w.get::<Name>(e).is_some_and(|n| n.as_str() == "mixamorig:LeftUpLeg") {
+                    break w.get::<Transform>(e).unwrap().rotation;
+                }
+                if let Some(children) = w.get::<Children>(e) {todo.extend(children.iter());}
+            }
+        });
+        assert!(
+            a.abs_diff_eq(b, 0.00001) || a.abs_diff_eq(-b, 0.00001),
+            "speed {speed}: preview thigh {a:?}, game thigh {b:?}"
+        );
+        if let Some(prev) = previous {
+            assert!(
+                a.angle_between(prev).abs() > 0.001,
+                "speed changed but the leg pose did not"
+            );
+        }
+        previous = Some(a);
+    }
+    // Pure run is still selected. Its first exported pose also closes the
+    // loop. Holding it for the first 1/30 s made the planted right foot slide.
+    let player = app.world().get::<AnimationGraphBound>(game).unwrap().player;
+    let toe = app
+        .world_mut()
+        .query::<(Entity, &Name, &bevy::animation::AnimatedBy)>()
+        .iter(app.world())
+        .find(|(_, name, owner)| name.as_str() == "mixamorig:RightToeBase" && owner.0 == player)
+        .expect("Jan's right toe belongs to this player")
+        .0;
+    app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+        std::time::Duration::ZERO,
+    ));
+    let toe_z = [0.0, 1.0 / 60.0, 1.0 / 30.0].map(|time| {
+        for (_, clip) in app
+            .world_mut()
+            .get_mut::<AnimationPlayer>(player)
+            .unwrap()
+            .playing_animations_mut()
+        {
+            clip.set_seek_time(time);
+        }
+        app.update();
+        app.world()
+            .get::<GlobalTransform>(toe)
+            .unwrap()
+            .translation()
+            .z
+    });
+    assert!(
+        toe_z.windows(2).all(|pair| pair[0] - pair[1] > 0.01),
+        "the right toe must keep moving backwards across the first run interval: {toe_z:?}"
+    );
+}
+
+#[test]
+fn jan_gait_sync_keeps_one_contact_clock_through_the_walk_run_crossover() {
+    use bevy::{ecs::message::MessageCursor, world_serialization::WorldAssetRoot};
+    use jackdaw_animation_runtime::graph::{GaitFoot, GaitFootstep};
+    use jackdaw_animation_runtime::{
+        AnimationGraphAsset, AnimationGraphBound, AnimationGraphSource,
+    };
+    let (mut app, project) = editor_in_a_fresh_project();
+    util::fixed_frame_clock(&mut app);
+    let path = "animation/JanGait.animgraph.bsn";
+    let file = project.path().join("assets").join(path);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::copy(util::workspace_root().join("assets").join(path), &file).unwrap();
+    call(&mut app, "animation.graph.open", &[("path", path.into())]);
+    let original = app.world().resource::<AnimationGraphDoc>().def.clone();
+    let edit_contacts = |app: &mut App, left: f64, right: f64| {
+        call(
+            app,
+            "animation.graph.edit_blend_point",
+            &[
+                ("name", "Locomotion".into()),
+                ("index", 1_i64.into()),
+                ("action", "contacts".into()),
+                ("left", left.into()),
+                ("right", right.into()),
+            ],
+        );
+    };
+    edit_contacts(&mut app, 0.25, 0.75);
+    let modified = app.world().resource::<AnimationGraphDoc>().def.clone();
+    assert_ne!(modified, original);
+    edit_contacts(&mut app, 0.75, 0.75);
+    assert_eq!(modified, app.world().resource::<AnimationGraphDoc>().def);
+    call(&mut app, "history.undo", &[]);
+    assert_eq!(original, app.world().resource::<AnimationGraphDoc>().def);
+    call(&mut app, "animation.graph.save", &[]);
+    call(&mut app, "animation.graph.open", &[("path", path.into())]);
+    assert_eq!(original, app.world().resource::<AnimationGraphDoc>().def);
+    let scene = util::jan_scene(&mut app);
+    let [sync, plain] = [true, false].map(|enabled| {
+        let mut def = original.clone();
+        let AnimationMotion::Blend1d { points, .. } = &mut def.states[0].motion else {
+            panic!("Jan blend")
+        };
+        assert!(points[0].contacts.is_none());
+        assert!(
+            points[1..]
+                .iter()
+                .all(|p| p.contacts.is_some_and(|c| c.valid()))
+        );
+        if !enabled {
+            for point in points {
+                point.contacts = None;
+            }
+        }
+        let graph = app
+            .world_mut()
+            .resource_mut::<Assets<AnimationGraphAsset>>()
+            .add(AnimationGraphAsset { def });
+        app.world_mut()
+            .spawn((
+                WorldAssetRoot(scene.clone()),
+                Transform::default(),
+                AnimationGraphRef {
+                    path: path.into(),
+                    ..default()
+                },
+                AnimationGraphSource(graph),
+            ))
+            .id()
+    });
+    let mut events = MessageCursor::<GaitFootstep>::default();
+    util::wait_for_jan_rigs(&mut app, &[sync, plain], std::time::Duration::from_secs(15));
+    let feet = [sync, plain].map(|rig| {
+        ["mixamorig:LeftToeBase", "mixamorig:RightToeBase"].map(|name| {
+            let mut todo = vec![rig];
+            loop {
+                let e = todo.pop().expect("Jan toe");
+                if app
+                    .world()
+                    .get::<Name>(e)
+                    .is_some_and(|n| n.as_str() == name)
+                {
+                    break e;
+                }
+                if let Some(kids) = app.world().get::<Children>(e) {
+                    todo.extend(kids.iter());
+                }
+            }
+        })
+    });
+    let positions = |app: &App| {
+        feet.map(|pair| pair.map(|e| app.world().get::<GlobalTransform>(e).unwrap().translation()))
+    };
+    let gltf_handle = app
+        .world()
+        .resource::<AssetServer>()
+        .load::<bevy::gltf::Gltf>("jan/jan.gltf");
+    let walk = app
+        .world()
+        .resource::<Assets<bevy::gltf::Gltf>>()
+        .get(&gltf_handle)
+        .unwrap()
+        .named_animations["walk"]
+        .clone();
+    let walk_duration = app
+        .world()
+        .resource::<Assets<AnimationClip>>()
+        .get(&walk)
+        .unwrap()
+        .duration();
+    let bound = app.world().get::<AnimationGraphBound>(sync).unwrap();
+    let skeleton = bound.player;
+    let compiled = app
+        .world()
+        .resource::<Assets<AnimationGraph>>()
+        .get(&bound.graph)
+        .unwrap();
+    let walk_node=compiled.nodes().find(|&n|matches!(&compiled[n].node_type,bevy::animation::graph::AnimationNodeType::Clip(h) if h==&walk)).unwrap();
+    let mut prev = positions(&app);
+    let mut path_lengths = [0.0; 2];
+    let mut stance = None;
+    let mut last_foot = None;
+    let mut count = 0;
+    let mut compared = 0;
+    let mut mismatch = [0; 2];
+    for frame in 0..600 {
+        let dt = 0.016;
+        let speed = 3.75 + 0.5 * (frame as f32 * dt * 3.0).sin();
+        for rig in [sync, plain] {
+            app.world_mut()
+                .get_mut::<AnimationParams>(rig)
+                .unwrap()
+                .set_float("speed", speed);
+            app.world_mut()
+                .get_mut::<Transform>(rig)
+                .unwrap()
+                .translation
+                .z += speed * dt;
+        }
+        app.update();
+        let sample = positions(&app);
+        let played = app
+            .world()
+            .get::<AnimationPlayer>(skeleton)
+            .unwrap()
+            .animation(walk_node)
+            .unwrap();
+        let from = played.last_seek_time().unwrap() / walk_duration;
+        let to = played.seek_time() / walk_duration;
+        let mut expected = None;
+        for (contact, foot) in [(0.3125, GaitFoot::Left), (0.8125, GaitFoot::Right)] {
+            if if to >= from {
+                from < contact && contact <= to
+            } else {
+                contact > from || contact <= to
+            } {
+                expected = Some(foot);
+            }
+        }
+        for ev in events.read(app.world().resource()) {
+            assert_eq!(ev.entity, sync);
+            assert_eq!(
+                expected.take(),
+                Some(ev.foot),
+                "event and actual sampled contact must agree at frame {frame}"
+            );
+            assert_eq!(ev.count, 1);
+            assert_ne!(last_foot, Some(ev.foot), "a foot fired twice");
+            last_foot = Some(ev.foot);
+            stance = Some((frame, if ev.foot == GaitFoot::Left { 0 } else { 1 }));
+            count += 1;
+        }
+        assert_eq!(expected, None, "missing contact at frame {frame}");
+        if let Some((start, foot)) = stance
+            && frame > start
+            && frame <= start + 5
+        {
+            compared += 1;
+            for i in 0..2 {
+                let travel = sample[i][foot] - prev[i][foot];
+                path_lengths[i] += Vec2::new(travel.x, travel.z).length();
+                if sample[i][foot].y > sample[i][1 - foot].y + 0.02 {
+                    mismatch[i] += 1;
+                }
+            }
+        }
+        prev = sample;
+    }
+    eprintln!(
+        "Jan 9.6s crossover: {count} contacts; {compared} support samples; horizontal toe travel (sync,plain) {path_lengths:?} m; opposite toe lower by >2cm {mismatch:?}"
+    );
+    assert!(
+        (20..=24).contains(&count),
+        "unexpected stride cadence: {count}"
+    );
+    // Each measured stance covers five 16 ms samples inside the short lock.
+    assert!(
+        compared > 0 && path_lengths[0] / (compared as f32) < 0.001,
+        "Jan's support toe should drift less than 1 mm per sample on average while planted"
+    );
+    assert!(
+        path_lengths[0] < path_lengths[1],
+        "sync should reduce contact-window horizontal travel"
+    );
+    assert!(
+        mismatch[0] < mismatch[1],
+        "sync should reduce wrong-side support"
+    );
+}
+
+#[path = "triangle.rs"]
+mod triangle;
+
+#[path = "overlay.rs"]
+mod overlay;

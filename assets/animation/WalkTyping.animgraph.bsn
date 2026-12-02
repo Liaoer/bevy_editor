@@ -1,0 +1,13 @@
+jackdaw_animation_runtime::graph::AnimationGraphDef {
+    entry: "WalkTyping",
+    parameters: [jackdaw_animation_runtime::graph::AnimationParameterDef { name: "upper_weight", default: 0.7 }],
+    states: [jackdaw_animation_runtime::graph::AnimationGraphState {
+        name: "WalkTyping",
+        motion: jackdaw_animation_runtime::graph::AnimationMotion::SubtreeOverride {
+            base: jackdaw_animation_runtime::graph::AnimationClipRef { source: "jan/jan.gltf", clip: "walk" },
+            overlay: jackdaw_animation_runtime::graph::AnimationClipRef { source: "jan/jan.gltf", clip: "typing" },
+            subtree: "mixamorig:Hips/mixamorig:Spine",
+            weight_parameter: "upper_weight",
+        },
+    }],
+}
