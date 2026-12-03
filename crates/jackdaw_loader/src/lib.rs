@@ -235,6 +235,11 @@ impl Plugin for DylibLoaderPlugin {
                     loaded += 1;
                 }
                 Err(err) => {
+                    // The loader returned normally. Only an interrupted activation
+                    // should leave a crash sentinel for the next launch to recover.
+                    if let Some(guard) = guard {
+                        guard.disarm();
+                    }
                     warn!("Failed to load {}: {err}", file.display());
                     failed += 1;
                 }
