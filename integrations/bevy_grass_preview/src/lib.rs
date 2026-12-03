@@ -6,6 +6,7 @@ mod scene;
 mod scene_edit;
 mod scene_weather;
 
+pub use preview::TerrainGrassPreviewSystems;
 pub use scene::run as run_scene;
 
 pub fn install_preview(app: &mut App) {

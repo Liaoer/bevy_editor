@@ -26,23 +26,45 @@ use jackdaw_terrain::{
 use crate::{appearance_bytes, density_bytes, horizon, map_image};
 
 pub(crate) fn install(app: &mut App) {
-    app.insert_resource(GrassRendererSettings {
-        max_fields: 1,
-        ..GrassRendererSettings::default().with_memory_preset(GrassMemoryPreset::LowMemory)
-    })
-    .insert_resource(GrassAntiAliasing::KeepCamera)
-    .add_plugins(ProceduralGrassPlugin)
-    .init_resource::<PreviewState>()
-    .register_extension::<GrassPreviewExtension>()
-    .add_systems(
-        Update,
-        (
-            sync_preview.after(sync_terrain_detail),
-            sync_preview_horizon,
-            hide_replaced_detail.after(DetailSystems::Rebuild),
-        )
-            .chain(),
-    );
+    if !app.is_plugin_added::<ProceduralGrassPlugin>() {
+        app.insert_resource(GrassRendererSettings {
+            max_fields: 1,
+            ..GrassRendererSettings::default().with_memory_preset(GrassMemoryPreset::LowMemory)
+        })
+        .insert_resource(GrassAntiAliasing::KeepCamera)
+        .add_plugins(ProceduralGrassPlugin);
+    }
+    app.init_resource::<PreviewState>()
+        .register_extension::<GrassPreviewExtension>()
+        .add_observer(hide_grass_counter_readback)
+        .add_systems(First, capture_field_readback)
+        .add_systems(
+            Update,
+            (
+                sync_preview.after(sync_terrain_detail),
+                sync_preview_horizon,
+                hide_replaced_detail.after(DetailSystems::Rebuild),
+            )
+                .chain()
+                .in_set(TerrainGrassPreviewSystems),
+        );
+}
+
+/// Schedule another viewport camera owner before terrain grass preview.
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TerrainGrassPreviewSystems;
+
+fn hide_grass_counter_readback(
+    added: On<Add<bevy::render::gpu_readback::Readback>>,
+    names: Query<&Name>,
+    mut commands: Commands,
+) {
+    if names
+        .get(added.entity)
+        .is_ok_and(|name| name.as_str() == "Procedural grass counter readback")
+    {
+        commands.entity(added.entity).insert(EditorEntity);
+    }
 }
 
 #[derive(Default)]
@@ -71,6 +93,7 @@ impl JackdawExtension for GrassPreviewExtension {
 struct PreviewState {
     enabled: bool,
     camera: Option<Entity>,
+    previous_anti_aliasing: Option<GrassAntiAliasing>,
     field: Option<LiveField>,
     binding: Option<(String, Handle<GrassSpecies>)>,
 }
@@ -85,6 +108,7 @@ struct LiveField {
     source: DetailLayer,
     revision: Option<u64>,
     entity: Entity,
+    counter_sample: Option<(u32, [u32; 3])>,
     density: Handle<Image>,
     blade_height: Option<VisualMap>,
     blade_color: Option<VisualMap>,
@@ -92,6 +116,26 @@ struct LiveField {
     variant: Handle<GrassVariant>,
     horizon_color: Handle<Image>,
     horizon_palette: Vec<GrassType>,
+}
+
+fn capture_field_readback(
+    metrics: Res<GrassStats>,
+    mut last_generation: Local<u32>,
+    fields: Query<&GrassFieldStats>,
+    mut preview: ResMut<PreviewState>,
+) {
+    let generation = metrics.counter_readback_generation;
+    if *last_generation == generation {
+        return;
+    }
+    *last_generation = generation;
+    // Extraction delivers the GPU counts. This frame's projection replaces
+    // GrassFieldStats, so retain the sample before it runs.
+    if let Some(field) = preview.field.as_mut()
+        && let Ok(stats) = fields.get(field.entity)
+    {
+        field.counter_sample = Some((generation, stats.drawn_lod));
+    }
 }
 
 struct VisualMap {
@@ -156,13 +200,14 @@ fn gpu_grass_preview_status(_: In<OperatorParameters>, world: &mut World) -> Ope
         .as_ref()
         .and_then(|field| world.get::<GrassField>(field.entity))
         .and_then(|field| field.visuals.fixed_lod);
-    let drawn = preview
+    let sample = preview
         .field
         .as_ref()
-        .and_then(|field| world.get::<GrassFieldStats>(field.entity))
-        .map(|stats| stats.drawn_lod);
+        .and_then(|field| field.counter_sample);
+    let counter_readback_generation = sample.map(|(generation, _)| generation);
+    let drawn = sample.map(|(_, drawn)| drawn);
     let report = format!(
-        "enabled={} status={} field={details:?} draw_generation={} asset={bound:?} type_map={types} palette={palette:?} overlay={overlay:?} fixed_lod={fixed_lod:?} drawn={drawn:?} profile={profile:?}",
+        "enabled={} status={} field={details:?} draw_generation={} asset={bound:?} type_map={types} palette={palette:?} overlay={overlay:?} fixed_lod={fixed_lod:?} drawn={drawn:?} counter_readback_generation={counter_readback_generation:?} profile={profile:?}",
         preview.enabled,
         if preview.enabled {
             format!("{status:?}")
@@ -184,6 +229,7 @@ fn sync_preview(
     mut paint: ResMut<TerrainPaintState>,
     store: Res<TerrainDataStore>,
     settings: Res<GrassRendererSettings>,
+    mut anti_aliasing: ResMut<GrassAntiAliasing>,
     cameras: Query<(Entity, Has<GrassCamera>), With<MainViewportCamera>>,
     terrains: Query<&Terrain>,
     mut grass_fields: Query<&mut GrassField>,
@@ -250,8 +296,17 @@ fn sync_preview(
         {
             entity.remove::<GrassCamera>();
         }
+        if let Some(previous) = preview.previous_anti_aliasing.take() {
+            anti_aliasing.set_if_neq(previous);
+        }
         return;
     };
+    if preview.previous_anti_aliasing.is_none() {
+        // Terrain keeps the editor camera's transparency and AA. Restore the
+        // shared renderer's policy when another preview takes the viewport.
+        preview.previous_anti_aliasing = Some(*anti_aliasing);
+        anti_aliasing.set_if_neq(GrassAntiAliasing::KeepCamera);
+    }
     if preview.camera != Some(camera) {
         if let Some(old_camera) = preview.camera.replace(camera)
             && let Ok(mut entity) = commands.get_entity(old_camera)
@@ -462,6 +517,7 @@ fn sync_preview(
         source: source.layer.clone(),
         revision,
         entity,
+        counter_sample: None,
         density,
         blade_height,
         blade_color,
