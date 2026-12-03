@@ -978,13 +978,11 @@ fn spawn_detail_sections(
         &layer.name,
         DetailTextField("name"),
     );
-    spawn_detail_text_row(
-        commands,
-        section.body,
-        "Grass asset",
-        layer.grass_species.as_deref().unwrap_or(""),
-        DetailTextField("grass_species"),
-    );
+    commands.spawn((
+        Node::default(),
+        ChildOf(section.body),
+        TerrainDetailLayerControls,
+    ));
     spawn_varieties(commands, section.body, layer);
     spawn_checkbox(
         commands,
@@ -1410,6 +1408,10 @@ fn on_variety_mesh_commit(
     };
     set_variety_field(&mut commands, field.0, "mesh", event.text.clone());
 }
+
+/// Slot for application-provided controls for the active detail layer.
+#[derive(Component)]
+pub struct TerrainDetailLayerControls;
 
 /// One text field of the selected layer, beside its name.
 fn spawn_detail_text_row(

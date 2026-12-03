@@ -26,8 +26,7 @@ use super::ui_fields::{
     spawn_hint, spawn_scrub_chip, spawn_tile, spawn_tile_grid, spawn_tile_remove,
 };
 use super::{
-    DetailPaintMap, DetailPreviewLod, PaintDomain, TerrainBrushSettings, TerrainEditMode,
-    TerrainPaintState,
+    DetailPaintMap, PaintDomain, TerrainBrushSettings, TerrainEditMode, TerrainPaintState,
 };
 use jackdaw_api::terrain::TerrainToolOptions;
 use jackdaw_editor_core::selection::Selection;
@@ -51,6 +50,10 @@ pub(super) fn plugin(app: &mut App) {
 /// Marker for the terrain options bar container.
 #[derive(Component)]
 pub struct TerrainOptionsBar;
+
+/// Slot for application-provided controls in the active detail brush bar.
+#[derive(Component)]
+pub struct TerrainDetailBrushControls;
 
 /// Height of one row of the bar: a field's 22px control plus the bar's own
 /// vertical padding. The tool palette measures its constant offset from this,
@@ -220,8 +223,7 @@ struct TextureBarSignature {
     detail_layer: usize,
     detail_map: DetailPaintMap,
     detail_overlay: Option<DetailPaintMap>,
-    detail_preview_lod: DetailPreviewLod,
-    detail_gpu_preview_active: bool,
+    detail_appearance_enabled: bool,
     species_asset: Option<String>,
     species_palette: Option<(String, Vec<String>)>,
     species_slot: u8,
@@ -281,8 +283,7 @@ fn update_options_bar_content(
         detail_layer: paint_state.detail_layer,
         detail_map: paint_state.detail_map,
         detail_overlay: paint_state.detail_overlay,
-        detail_preview_lod: paint_state.detail_preview_lod,
-        detail_gpu_preview_active: paint_state.detail_gpu_preview_active,
+        detail_appearance_enabled: paint_state.detail_appearance_enabled,
         species_asset: selected_terrain
             .and_then(|terrain| {
                 super::detail::selected_detail_layer(terrain, paint_state.detail_layer)
@@ -708,13 +709,12 @@ fn spawn_detail_paint_bar(
         return;
     };
     spawn_hint(commands, parent, &format!("Layer: {}", layer.name));
-    let mut maps = vec![
-        DetailPaintMap::Density,
-        DetailPaintMap::Height,
-        DetailPaintMap::Color,
-    ];
-    if layer.grass_species.is_some() {
-        maps.push(DetailPaintMap::Species);
+    let mut maps = vec![DetailPaintMap::Density];
+    if paint.detail_appearance_enabled {
+        maps.extend([DetailPaintMap::Height, DetailPaintMap::Color]);
+        if layer.grass_species.is_some() {
+            maps.push(DetailPaintMap::Species);
+        }
     }
     let chosen = maps
         .iter()
@@ -778,8 +778,8 @@ fn spawn_detail_paint_bar(
         spawn_scrub_chip(
             commands,
             parent,
-            "Grass Height %",
-            "Blade length as a percentage of the layer's height. Ctrl restores full height.",
+            "Detail Height %",
+            "Instance height as a percentage of the layer's height. Ctrl restores full height.",
             paint.detail_height_percent,
             0.0..100.0,
             FieldKind::Count,
@@ -832,11 +832,12 @@ fn spawn_detail_paint_bar(
             spawn_hint(
                 commands,
                 parent,
-                "Load the bound Grass asset in GPU Grass Preview.",
+                "The detail tool has not loaded a palette for this layer.",
             );
         }
     }
-    spawn_detail_view_controls(commands, parent, paint);
+    spawn_detail_view_controls(commands, parent, paint, maps);
+    commands.spawn((Node::default(), ChildOf(parent), TerrainDetailBrushControls));
     if paint.detail_map != DetailPaintMap::Density {
         spawn_checkbox(
             commands,
@@ -850,13 +851,13 @@ fn spawn_detail_paint_bar(
     for (label, description, percent, field) in [
         (
             "Paint to %",
-            "Add grass up to this coverage. Denser areas are unaffected.",
+            "Add detail up to this coverage. Denser areas are unaffected.",
             paint.detail_paint_percent,
             TextureField::DetailPaintPercent,
         ),
         (
             "Erase to %",
-            "Thin grass to this coverage when using Erase or Ctrl. Sparser areas are unaffected.",
+            "Thin detail to this coverage when using Erase or Ctrl. Sparser areas are unaffected.",
             paint.detail_erase_percent,
             TextureField::DetailErasePercent,
         ),
@@ -881,15 +882,19 @@ fn spawn_detail_paint_bar(
     );
 }
 
-fn spawn_detail_view_controls(commands: &mut Commands, parent: Entity, paint: &TerrainPaintState) {
+fn spawn_detail_view_controls(
+    commands: &mut Commands,
+    parent: Entity,
+    paint: &TerrainPaintState,
+    maps: Vec<DetailPaintMap>,
+) {
     let overlay_selected = paint
         .detail_overlay
-        .and_then(|map| DetailPaintMap::ALL.iter().position(|mode| *mode == map))
+        .and_then(|map| maps.iter().position(|mode| *mode == map))
         .map_or(0, |index| index + 1);
     let options = std::iter::once("Overlay off".to_owned())
         .chain(
-            DetailPaintMap::ALL
-                .into_iter()
+            maps.iter()
                 .map(|mode| format!("Overlay · {}", mode.label())),
         )
         .collect();
@@ -898,52 +903,23 @@ fn spawn_detail_view_controls(commands: &mut Commands, parent: Entity, paint: &T
             combobox::combobox_with_selected(options, overlay_selected),
             ChildOf(parent),
         ))
-        .observe(|event: On<ComboBoxChangeEvent>, mut commands: Commands| {
-            let name = event
-                .selected
-                .checked_sub(1)
-                .and_then(|index| DetailPaintMap::ALL.get(index))
-                .map_or("off", |map| map.id());
-            commands
-                .operator(crate::detail_ops::TerrainDetailViewOp::ID)
-                .param("overlay", name)
-                .settings(CallOperatorSettings {
-                    creates_history_entry: false,
-                    execution_context: ExecutionContext::Invoke,
-                })
-                .call();
-        });
-    if paint.detail_gpu_preview_active {
-        let selected = match paint.detail_preview_lod {
-            DetailPreviewLod::Auto => 0,
-            DetailPreviewLod::Near => 1,
-            DetailPreviewLod::Middle => 2,
-            DetailPreviewLod::Far => 3,
-        };
-        let options = ["LOD · Auto", "LOD · Near", "LOD · Middle", "LOD · Far"]
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
-        commands
-            .spawn((
-                combobox::combobox_with_selected(options, selected),
-                ChildOf(parent),
-            ))
-            .observe(|event: On<ComboBoxChangeEvent>, mut commands: Commands| {
-                let name = ["auto", "near", "middle", "far"]
-                    .get(event.selected)
-                    .copied()
-                    .unwrap_or("auto");
+        .observe(
+            move |event: On<ComboBoxChangeEvent>, mut commands: Commands| {
+                let name = event
+                    .selected
+                    .checked_sub(1)
+                    .and_then(|index| maps.get(index))
+                    .map_or("off", |map| map.id());
                 commands
                     .operator(crate::detail_ops::TerrainDetailViewOp::ID)
-                    .param("lod", name)
+                    .param("overlay", name)
                     .settings(CallOperatorSettings {
                         creates_history_entry: false,
                         execution_context: ExecutionContext::Invoke,
                     })
                     .call();
-            });
-    }
+            },
+        );
 }
 
 /// The Texture-mode bar: brush radius and falloff, opacity, which texture is
@@ -1468,8 +1444,7 @@ mod tests {
                 detail_layer: 0,
                 detail_map: DetailPaintMap::Density,
                 detail_overlay: None,
-                detail_preview_lod: DetailPreviewLod::Auto,
-                detail_gpu_preview_active: false,
+                detail_appearance_enabled: false,
                 species_asset: None,
                 species_palette: None,
                 species_slot: 0,

@@ -122,10 +122,10 @@ pub struct DetailLayerSource {
     pub density: Vec<u16>,
     /// The density channel's ceiling: a cell reading this is full coverage.
     pub max: u16,
-    /// Optional appearance channels for a runtime grass asset.
-    pub grass_height: Option<Vec<u16>>,
-    pub grass_color: Option<Vec<u16>>,
-    pub grass_types: Option<Vec<u16>>,
+    /// Optional height, tint and type channels used by detail renderers.
+    pub height: Option<Vec<u16>>,
+    pub tint: Option<Vec<u16>>,
+    pub types: Option<Vec<u16>>,
     /// How the layer reads.
     pub layer: DetailLayer,
     /// What the placement is seeded from: the grid's placement and the density
@@ -159,8 +159,7 @@ impl TerrainDetailSource {
                 };
                 let mut layer = layer.clone();
                 layer.take_legacy_mesh();
-                let grass_map = |name: Option<&str>, element| {
-                    layer.grass_species.as_ref()?;
+                let appearance_map = |name: Option<&str>, element| {
                     let name = name?;
                     let channel = data.channels.iter().position(|descriptor| {
                         descriptor.name == name && descriptor.element == element
@@ -170,9 +169,9 @@ impl TerrainDetailSource {
                 DetailLayerSource {
                     density,
                     max,
-                    grass_height: grass_map(layer.height_channel.as_deref(), ChannelElement::U8),
-                    grass_color: grass_map(layer.color_channel.as_deref(), ChannelElement::U16),
-                    grass_types: grass_map(layer.type_channel.as_deref(), ChannelElement::U8),
+                    height: appearance_map(layer.height_channel.as_deref(), ChannelElement::U8),
+                    tint: appearance_map(layer.color_channel.as_deref(), ChannelElement::U16),
+                    types: appearance_map(layer.type_channel.as_deref(), ChannelElement::U8),
                     seed: seed_of(&grid, &layer.density_channel),
                     layer,
                 }

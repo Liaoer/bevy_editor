@@ -12,9 +12,7 @@ use jackdaw_scene_types::{
 };
 
 use super::detail::mark_detail_dirty;
-use super::paint::{
-    DetailPaintMap, DetailPreviewLod, PaintDomain, SetTerrainChannel, TerrainPaintState,
-};
+use super::paint::{DetailPaintMap, PaintDomain, SetTerrainChannel, TerrainPaintState};
 use super::scatter::resolve_terrain;
 use super::stamp_ops::{StampTarget, stamp_target};
 use super::store::TerrainDataStore;
@@ -556,9 +554,9 @@ pub(crate) fn terrain_detail_variety_remove(
             String,
             doc = "Density, height, color or species. Omit to keep the current brush."
         ),
-        height(f64, doc = "Grass height to paint as a percentage, 0–100."),
-        color(String, doc = "Grass tint to paint, as #rrggbb."),
-        species(i64, doc = "Zero-based grass type slot in the bound asset.")
+        height(f64, doc = "Detail height to paint as a percentage, 0–100."),
+        color(String, doc = "Detail tint to paint, as #rrggbb."),
+        species(i64, doc = "Zero-based type slot in the bound detail palette.")
     )
 )]
 pub(crate) fn terrain_detail_paint(
@@ -640,15 +638,9 @@ pub(crate) fn terrain_detail_paint(
 #[operator(
     id = "terrain.detail.view",
     label = "Set Detail Brush Preview",
-    description = "Switch the terrain overlay and fix the GPU grass LOD while painting.",
+    description = "Switch the selected detail layer's terrain overlay.",
     allows_undo = false,
-    params(
-        overlay(String, doc = "Off, density, height, color or species."),
-        lod(
-            String,
-            doc = "Auto, near, middle or far. Applies in Detail paint mode."
-        )
-    )
+    params(overlay(String, doc = "Off, density, height, color or species."))
 )]
 pub(crate) fn terrain_detail_view(
     params: In<OperatorParameters>,
@@ -668,26 +660,9 @@ pub(crate) fn terrain_detail_view(
             Some(Some(map))
         }
     };
-    let lod = match params.0.as_str("lod") {
-        None => None,
-        Some("auto") => Some(DetailPreviewLod::Auto),
-        Some("near") => Some(DetailPreviewLod::Near),
-        Some("middle") => Some(DetailPreviewLod::Middle),
-        Some("far") => Some(DetailPreviewLod::Far),
-        Some(_) => {
-            warn_caller(
-                world,
-                "terrain.detail.view: expected LOD auto, near, middle or far",
-            );
-            return OperatorResult::Cancelled;
-        }
-    };
     let mut paint = world.resource_mut::<TerrainPaintState>();
     if let Some(overlay) = overlay {
         paint.detail_overlay = overlay;
-    }
-    if let Some(lod) = lod {
-        paint.detail_preview_lod = lod;
     }
     OperatorResult::Finished
 }
@@ -773,7 +748,7 @@ pub(crate) fn prepare_appearance_channel(
             }),
             world,
         );
-        history.end_span(span, "Add Grass Appearance Channel");
+        history.end_span(span, "Add Detail Appearance Channel");
     });
     true
 }

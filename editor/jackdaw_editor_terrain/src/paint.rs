@@ -74,15 +74,6 @@ pub enum DetailPaintMap {
     Species,
 }
 
-#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DetailPreviewLod {
-    #[default]
-    Auto,
-    Near,
-    Middle,
-    Far,
-}
-
 impl DetailPaintMap {
     pub(crate) const ALL: [Self; 4] = [Self::Density, Self::Height, Self::Color, Self::Species];
 
@@ -102,9 +93,9 @@ impl DetailPaintMap {
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Density => "Density",
-            Self::Height => "Grass Height",
-            Self::Color => "Grass Color",
-            Self::Species => "Grass Species",
+            Self::Height => "Detail Height",
+            Self::Color => "Detail Tint",
+            Self::Species => "Detail Type",
         }
     }
 
@@ -174,7 +165,7 @@ pub struct TerrainPaintState {
     pub detail_height_percent: f32,
     pub detail_color: [u8; 3],
     pub detail_species_slot: u8,
-    /// Names projected from the grass asset used by the selected layer.
+    /// Optional type names supplied by a detail tool for the layer's asset.
     pub detail_species_palette: Option<(String, Vec<String>)>,
     /// How far a cell crosses toward full detail cover per second at full brush
     /// strength, `0.0..=1.0`, scaled by falloff and frame `dt`.
@@ -185,9 +176,8 @@ pub struct TerrainPaintState {
     pub detail_erase_percent: f32,
     /// Show the selected detail layer's coverage on the terrain surface.
     pub detail_overlay: Option<DetailPaintMap>,
-    pub detail_preview_lod: DetailPreviewLod,
-    /// Supplied by the GPU Grass Preview integration.
-    pub detail_gpu_preview_active: bool,
+    /// Whether an installed detail tool offers appearance channels in the brush bar.
+    pub detail_appearance_enabled: bool,
     /// Whether the detail brush thins cells out rather than thickening them.
     /// Ctrl does the same for one stroke.
     pub detail_erase: bool,
@@ -236,8 +226,7 @@ impl Default for TerrainPaintState {
             detail_paint_percent: 100.0,
             detail_erase_percent: 0.0,
             detail_overlay: None,
-            detail_preview_lod: DetailPreviewLod::Auto,
-            detail_gpu_preview_active: false,
+            detail_appearance_enabled: false,
             detail_erase: false,
             detail_stroke: None,
             restore_auto: false,
@@ -392,9 +381,9 @@ impl EditorCommand for SetDetailChannel {
     fn description(&self) -> &str {
         match self.map {
             DetailPaintMap::Density => "Paint Detail",
-            DetailPaintMap::Height => "Paint Grass Height",
-            DetailPaintMap::Color => "Paint Grass Color",
-            DetailPaintMap::Species => "Paint Grass Species",
+            DetailPaintMap::Height => "Paint Detail Height",
+            DetailPaintMap::Color => "Paint Detail Tint",
+            DetailPaintMap::Species => "Paint Detail Type",
         }
     }
 

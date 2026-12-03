@@ -42,7 +42,8 @@ use jackdaw_editor_core::texture_import::StackedTextureSources;
 use jackdaw_editor_core::viewport::ViewportSlots;
 
 pub use jackdaw_editor_core::terrain_mode::{TERRAIN_EDITOR_EXTENSION_ID, TERRAIN_WINDOW_ID};
-pub use options_bar::TerrainOptionsBar;
+pub use options_bar::{TerrainDetailBrushControls, TerrainOptionsBar};
+pub use panel::TerrainDetailLayerControls;
 
 /// The terrain an undo entry recorded as `entity`: the entity holding its
 /// document node now, if that is still a terrain.
@@ -53,7 +54,7 @@ pub(crate) fn live_terrain(world: &World, entity: Entity) -> Option<Entity> {
         .is_some()
         .then_some(entity)
 }
-pub use paint::{DetailPaintMap, DetailPreviewLod, PaintDomain, TerrainPaintState};
+pub use paint::{DetailPaintMap, PaintDomain, TerrainPaintState};
 pub use palette::TerrainPalette;
 pub use regions::{RegionVisibility, TerrainRegionView};
 pub use store::TerrainDataStore;
