@@ -58,6 +58,13 @@ pub struct PiePrebuildState {
     attempted: bool,
 }
 
+impl PiePrebuildState {
+    /// A scene-only open defers compilation until Play is requested.
+    pub fn skip_prebuild(&mut self) {
+        self.attempted = true;
+    }
+}
+
 /// Turns the open-time pre-build off when set to `0`, `false` or empty.
 pub const ENV_PIE_PREBUILD: &str = "JACKDAW_PIE_PREBUILD";
 

@@ -4,7 +4,7 @@ use bevy::text::{FontSize, FontSourceTemplate};
 use bevy::{
     input_focus::InputFocus,
     prelude::*,
-    tasks::{AsyncComputeTaskPool, Task, futures_lite::future},
+    tasks::{AsyncComputeTaskPool, IoTaskPool, Task, futures::check_ready, futures_lite::future},
     ui::InteractionDisabled,
     window::{PrimaryWindow, RawHandleWrapper},
 };
@@ -71,6 +71,10 @@ impl Plugin for ProjectSelectPlugin {
             .add_systems(
                 Update,
                 apply_pending_auto_open.run_if(in_state(AppState::ProjectSelect)),
+            )
+            .add_systems(
+                Update,
+                poll_native_project_open.run_if(resource_exists::<NativeProjectCheck>),
             )
             .add_systems(
                 Update,
@@ -478,18 +482,137 @@ pub fn enter_project_with(world: &mut World, root: PathBuf, skip_build: bool) {
     // type graph with this editor's SDK, so say so before the user
     // watches a doomed build.
     let manifest = project_manifest::ProjectManifest::read(&root);
-    let pins = project_manifest::compare_project(&root, &manifest);
     if manifest.native_pie {
-        if let Err(error) = project_manifest::check_native_pie_admission(&root, &manifest) {
-            warn!("Native PIE admission refused: {error}");
-            show_not_a_project_card(world, root, NotAProject::InvalidManifest(error));
-            return;
+        // If a restart is necessary, let the process with the right asset
+        // root own the check and its scene-only fallback.
+        if let Some(asset_root) =
+            world.get_resource::<jackdaw_editor_core::restart::AssetProjectRoot>()
+            && !jackdaw_editor_core::restart::opens_in_process(&asset_root.0, &root)
+        {
+            transition_to_editor(world, root);
+        } else {
+            start_native_project_open(world, root, manifest);
         }
-        info!("Admitted Bevy 0.20 game for native PIE: {}", root.display());
-    } else if pins.is_blocking() {
+        return;
+    }
+    let pins = project_manifest::compare_project(&root, &manifest);
+    if pins.is_blocking() {
         show_version_mismatch_card(world, root, pins);
         return;
     }
+    finish_project_open(world, root, manifest, pins);
+}
+
+#[derive(Resource)]
+struct NativeProjectCheck {
+    root: PathBuf,
+    task: Task<
+        Result<
+            (
+                project_manifest::ProjectManifest,
+                project_manifest::PinStatus,
+            ),
+            String,
+        >,
+    >,
+}
+
+fn start_native_project_open(
+    world: &mut World,
+    root: PathBuf,
+    manifest: project_manifest::ProjectManifest,
+) {
+    if world.contains_resource::<NativeProjectCheck>() {
+        return;
+    }
+    show_native_project_card(world, &root, None);
+    info!("Checking Native PIE dependencies for {}", root.display());
+    let project = root.clone();
+    let task = IoTaskPool::get().spawn(async move {
+        project_manifest::check_native_pie_admission(&project, &manifest)?;
+        let pins = project_manifest::compare_project(&project, &manifest);
+        Ok((manifest, pins))
+    });
+    world.insert_resource(NativeProjectCheck { root, task });
+}
+
+fn poll_native_project_open(world: &mut World) {
+    let Some(result) = world
+        .get_resource_mut::<NativeProjectCheck>()
+        .and_then(|mut check| check_ready(&mut check.task))
+    else {
+        return;
+    };
+    let NativeProjectCheck { root, .. } = world.remove_resource::<NativeProjectCheck>().unwrap();
+    match result {
+        Ok((manifest, pins)) => {
+            info!("Admitted Bevy 0.20 game for native PIE: {}", root.display());
+            finish_project_open(world, root, manifest, pins);
+        }
+        Err(error) => {
+            warn!(
+                "Native PIE admission refused for {}: {error}",
+                root.display()
+            );
+            show_native_project_card(world, &root, Some(&error));
+        }
+    }
+}
+
+fn show_native_project_card(world: &mut World, root: &Path, error: Option<&str>) {
+    let (_, card, font) = spawn_modal_card(world, 480.0, 700.0);
+    let title = if error.is_some() {
+        "Could not check Native PIE dependencies"
+    } else {
+        "Checking Native PIE dependencies"
+    };
+    spawn_card_title(world, card, title, &font);
+    let message = if let Some(error) = error {
+        // The log has the full retry output. Keep the actions visible on the card.
+        let detail = error
+            .lines()
+            .map(str::trim)
+            .find(|line| line.starts_with("error:"))
+            .or_else(|| error.lines().next())
+            .unwrap_or(error);
+        format!("{detail}\n\nSee the editor log for the full check output.")
+    } else {
+        format!(
+            "Cargo is checking {}. It may need to download locked dependencies. \
+             You can open the scenes while this check is pending.",
+            root.display()
+        )
+    };
+    spawn_card_body(world, card, message, &font);
+    let row = spawn_card_button_row(world, card);
+    let back = spawn_card_button(world, row, "Back", &font, false);
+    world
+        .entity_mut(back)
+        .observe(|_: On<PointerClick>, mut commands: Commands| {
+            commands.queue(close_new_project_modal);
+        });
+    let scenes = spawn_card_button(world, row, "Open Scenes Only", &font, true);
+    let root = root.to_path_buf();
+    world
+        .entity_mut(scenes)
+        .observe(move |_: On<PointerClick>, mut commands: Commands| {
+            let root = root.clone();
+            commands.queue(move |world: &mut World| {
+                close_new_project_modal(world);
+                world
+                    .get_resource_or_init::<jackdaw_editor_core::project_build::PiePrebuildState>()
+                    .skip_prebuild();
+                transition_to_editor(world, root);
+            });
+        });
+}
+
+fn finish_project_open(
+    world: &mut World,
+    root: PathBuf,
+    manifest: project_manifest::ProjectManifest,
+    pins: project_manifest::PinStatus,
+) {
     // A same-Bevy jackdaw change is safe to open, but the project still
     // claims the old version and still requests the old crate line, and
     // only an offer to fix it makes that actionable. A game asking for a
@@ -734,6 +857,7 @@ fn reopen_in_new_process(root: PathBuf) {
 
 /// Tear down any existing New Project modal. Idempotent.
 pub fn close_new_project_modal(world: &mut World) {
+    world.remove_resource::<NativeProjectCheck>();
     let mut q = world.query_filtered::<Entity, With<NewProjectModalRoot>>();
     let entities: Vec<Entity> = q.iter(world).collect();
     for entity in entities {
@@ -2882,6 +3006,41 @@ mod tests {
             .iter(world)
             .map(|text| text.0.clone())
             .collect()
+    }
+
+    #[test]
+    fn native_pie_open_shows_progress_and_keeps_scene_only_open_available_on_failure() {
+        let project = tempfile::tempdir().expect("project directory");
+        let root = project.path();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"game\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("jackdaw.toml"),
+            "native_pie = true\n[jackdaw]\nbevy = \"0.19\"\n",
+        )
+        .unwrap();
+        let mut world = card_world();
+
+        enter_project(&mut world, root.to_path_buf());
+        assert!(world.contains_resource::<NativeProjectCheck>());
+        let text = rendered_text(&mut world).join("\n");
+        assert!(text.contains("Checking Native PIE dependencies"));
+        assert!(text.contains("Open Scenes Only"));
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while world.contains_resource::<NativeProjectCheck>() {
+            poll_native_project_open(&mut world);
+            assert!(std::time::Instant::now() < deadline, "check did not finish");
+            std::thread::yield_now();
+        }
+        let text = rendered_text(&mut world).join("\n");
+        assert!(text.contains("Could not check Native PIE dependencies"));
+        assert!(text.contains("requires a Bevy 0.20 game"));
+        assert!(text.contains("Open Scenes Only"));
+        assert!(!world.contains_resource::<ProjectRoot>());
     }
 
     fn plan_with(
