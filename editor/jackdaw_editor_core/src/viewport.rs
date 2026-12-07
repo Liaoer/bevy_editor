@@ -898,7 +898,7 @@ struct HoveredViewport {
 /// after this, so they see the panel under the cursor this frame rather than the
 /// one it was over last frame.
 pub(crate) fn update_active_viewport(
-    windows: Query<&Window>,
+    cursor: UiCursorPos,
     hosts: Query<(
         Entity,
         &crate::viewport_host::ViewportHost,
@@ -922,10 +922,8 @@ pub(crate) fn update_active_viewport(
         fly_state.0 = false;
     }
 
-    let cursor = windows.single().ok().and_then(Window::cursor_position);
-
     let mut hovered: Option<HoveredViewport> = None;
-    if let Some(cursor) = cursor {
+    if let Some(cursor) = cursor.get() {
         for (entity, host, three_d, two_d) in &hosts {
             let hit = match host.mode {
                 ViewportMode::ThreeD => viewports

@@ -4,6 +4,7 @@
 
 | Key | Action |
 |-----|--------|
+| LMB + Drag (3D Select tool) | Pan the view |
 | RMB + Drag | Look around |
 | WASD | Move (forward / left / back / right) |
 | Q / E | Move up / down |

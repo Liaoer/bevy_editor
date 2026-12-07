@@ -94,6 +94,109 @@ fn open_scene(app: &App) -> Option<PathBuf> {
 }
 
 #[test]
+fn select_tool_pans_and_shift_drag_shows_a_marquee() {
+    use bevy::{
+        camera::{CameraProjection, RenderTargetInfo},
+        input::{ButtonState, mouse::MouseButtonInput},
+        ui::{
+            UiGlobalTransform,
+            widget::{NodeImageMode, ViewportNode},
+        },
+        window::PrimaryWindow,
+    };
+    use jackdaw::{selection::Selection, viewport::SceneViewport};
+
+    let project = fixture_project();
+    let mut app = editor_opening(project.path());
+    for _ in 0..16 {
+        app.update();
+    }
+    let world = app.world_mut();
+    let (center, camera) = world
+        .query_filtered::<(&ComputedNode, &UiGlobalTransform, &ViewportNode), With<SceneViewport>>()
+        .iter(world)
+        .find(|(node, _, _)| node.size().cmpgt(Vec2::ZERO).all())
+        .map(|(node, transform, viewport)| {
+            (
+                transform.translation * node.inverse_scale_factor(),
+                viewport.camera.unwrap(),
+            )
+        })
+        .unwrap();
+    let window = world
+        .query_filtered::<Entity, With<PrimaryWindow>>()
+        .single(world)
+        .unwrap();
+    let before = *world.get::<Transform>(camera).unwrap();
+    let selected = world.resource::<Selection>().entities.clone();
+    // Headless apps do not run the renderer's camera setup.
+    let mut view = world.get_mut::<Camera>(camera).unwrap();
+    view.computed.target_info = Some(RenderTargetInfo {
+        physical_size: UVec2::new(800, 600),
+        scale_factor: 1.0,
+    });
+    view.computed.clip_from_view = PerspectiveProjection::default().get_clip_from_view();
+
+    let move_cursor = |app: &mut App, position| {
+        app.world_mut()
+            .get_mut::<Window>(window)
+            .unwrap()
+            .set_cursor_position(Some(position));
+        app.update();
+    };
+    let left = |app: &mut App, state| {
+        app.world_mut().write_message(MouseButtonInput {
+            button: MouseButton::Left,
+            state,
+            window,
+        });
+        app.update();
+    };
+    let has_marquee = |app: &mut App| {
+        let world = app.world_mut();
+        world
+            .query::<(&ImageNode, &GlobalZIndex)>()
+            .iter(world)
+            .any(|(image, z)| z.0 == 50 && matches!(image.image_mode, NodeImageMode::Sliced(_)))
+    };
+
+    move_cursor(&mut app, center);
+    left(&mut app, ButtonState::Pressed);
+    move_cursor(&mut app, center + Vec2::new(40.0, 30.0));
+    assert!(!has_marquee(&mut app));
+    left(&mut app, ButtonState::Released);
+    let after = *app.world().get::<Transform>(camera).unwrap();
+    assert_ne!(after.translation, before.translation);
+    assert_eq!(after.translation.y, before.translation.y);
+    assert_eq!(after.rotation, before.rotation);
+    assert_eq!(app.world().resource::<Selection>().entities, selected);
+
+    let target = app
+        .world_mut()
+        .spawn((
+            Name::new("Marquee target"),
+            Transform::from_translation(after.translation + after.forward() * 6.0),
+        ))
+        .id();
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .press(KeyCode::ShiftLeft);
+    move_cursor(&mut app, center - Vec2::new(40.0, 30.0));
+    left(&mut app, ButtonState::Pressed);
+    move_cursor(&mut app, center + Vec2::new(40.0, 30.0));
+    assert!(has_marquee(&mut app));
+    left(&mut app, ButtonState::Released);
+    assert!(!has_marquee(&mut app));
+    assert_eq!(*app.world().get::<Transform>(camera).unwrap(), after);
+    assert!(
+        app.world()
+            .resource::<Selection>()
+            .entities
+            .contains(&target)
+    );
+}
+
+#[test]
 fn the_footer_names_the_scene_it_is_opening_before_it_opens_it() {
     let tmp = fixture_project();
     let mut app = editor_opening(tmp.path());

@@ -7,6 +7,13 @@ The full key list lives in
 [Keyboard Shortcuts](keyboard-shortcuts.md); this page is the
 plain-English version.
 
+## Pan and box select
+
+In the 3D viewport, activate the Select tool (`Q`) and drag with the
+left mouse button to pan across the level. A click selects an entity.
+Hold `Shift` before dragging to box-select. The dashed rectangle shows
+the selection area, and `Escape` cancels the box.
+
 ## Look and move
 
 Hold the right mouse button to enter look mode. While held:

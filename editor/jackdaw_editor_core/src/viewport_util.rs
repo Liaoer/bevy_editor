@@ -1,33 +1,120 @@
-use bevy::{picking::prelude::Pickable, prelude::*, ui::UiGlobalTransform};
+use bevy::{
+    asset::RenderAssetUsages,
+    image::ImageSampler,
+    picking::prelude::Pickable,
+    prelude::*,
+    render::render_resource::{Extent3d, TextureDimension, TextureFormat},
+    sprite::{BorderRect, SliceScaleMode, TextureSlicer},
+    ui::{UiGlobalTransform, widget::NodeImageMode},
+};
 
 use crate::default_style;
-use crate::viewport::SceneViewport;
+use crate::viewport::{SceneViewport, ViewportCursor};
 
 pub use jackdaw_api_internal::viewport::ViewportRemap;
 
-/// Build the rubber-band marquee overlay node spanning `start`..`current`
-/// in window pixels. Returns the node bundle without a marker component so
-/// each box-select system can attach its own marker and spawn-or-despawn
-/// against its own state.
-pub(crate) fn marquee_node(start: Vec2, current: Vec2) -> impl Bundle {
-    let min = start.min(current);
-    let max = start.max(current);
-    let size = max - min;
-    (
-        Node {
+const MARQUEE_CORNER: u32 = 2;
+const MARQUEE_DASH: u32 = 5;
+const MARQUEE_TILE: u32 = MARQUEE_DASH + 4;
+
+#[derive(Resource)]
+pub(crate) struct MarqueeTexture(Handle<Image>);
+
+pub(crate) fn init_marquee_texture(mut images: ResMut<Assets<Image>>, mut commands: Commands) {
+    let dimension = 2 * MARQUEE_CORNER + MARQUEE_TILE;
+    let mut pixels = Vec::with_capacity((dimension * dimension * 4) as usize);
+    for y in 0..dimension {
+        for x in 0..dimension {
+            let on_edge = |p: u32| p < MARQUEE_CORNER || p >= dimension - MARQUEE_CORNER;
+            let on_dash = |p: u32| on_edge(p) || p < MARQUEE_CORNER + MARQUEE_DASH;
+            let visible = (on_edge(y) && on_dash(x)) || (on_edge(x) && on_dash(y));
+            pixels.extend_from_slice(&[255, 255, 255, if visible { 255 } else { 0 }]);
+        }
+    }
+    let mut image = Image::new(
+        Extent3d {
+            width: dimension,
+            height: dimension,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        pixels,
+        TextureFormat::Rgba8UnormSrgb,
+        RenderAssetUsages::default(),
+    );
+    image.sampler = ImageSampler::nearest();
+    commands.insert_resource(MarqueeTexture(images.add(image)));
+}
+
+fn clip_marquee(start: Vec2, current: Vec2, size: Vec2) -> Option<Rect> {
+    let min = start.min(current).max(Vec2::ZERO);
+    let max = start.max(current).min(size);
+    (max.cmpge(min).all() && size.cmpgt(Vec2::ZERO).all()).then_some(Rect { min, max })
+}
+
+/// Use the same clipped range for the overlay and the selection hit-test.
+fn marquee_bounds(
+    camera: &Camera,
+    computed: &ComputedNode,
+    transform: &UiGlobalTransform,
+    start: Vec2,
+    current: Vec2,
+) -> Option<(Rect, ViewportRemap)> {
+    let map = ViewportRemap::new(camera, computed, transform);
+    let rect = clip_marquee(start - map.top_left, current - map.top_left, map.vp_size)?;
+    Some((rect, map))
+}
+
+pub(crate) fn sync_marquee<T: Component + Default>(
+    drag: Option<(Entity, Entity, Vec2, Vec2)>,
+    vp: &ViewportCursor,
+    overlays: &Query<Entity, With<T>>,
+    texture: &MarqueeTexture,
+    commands: &mut Commands,
+) {
+    let bounds = drag.and_then(|(camera, viewport, start, current)| {
+        let (camera, _) = vp.camera_for(camera)?;
+        let (computed, transform) = vp.viewport_for(viewport)?;
+        marquee_bounds(camera, computed, transform, start, current)
+    });
+    if let Some((rect, map)) = bounds {
+        let size = rect.size().max(Vec2::splat(1.0));
+        let origin = (rect.min + map.top_left).min(map.top_left + map.vp_size - size);
+        let node = Node {
             position_type: PositionType::Absolute,
-            left: Val::Px(min.x),
-            top: Val::Px(min.y),
+            left: Val::Px(origin.x),
+            top: Val::Px(origin.y),
             width: Val::Px(size.x),
             height: Val::Px(size.y),
-            border: UiRect::all(Val::Px(1.0)),
             ..default()
-        },
-        BackgroundColor(default_style::SELECTION_MARQUEE_BG),
-        BorderColor::all(default_style::SELECTION_MARQUEE_BORDER),
-        GlobalZIndex(50),
-        Pickable::IGNORE,
-    )
+        };
+        if let Some(entity) = overlays.iter().next() {
+            commands.entity(entity).insert(node);
+        } else {
+            commands.spawn((
+                T::default(),
+                crate::EditorEntity,
+                node,
+                BackgroundColor(default_style::SELECTION_MARQUEE_BG),
+                ImageNode {
+                    image: texture.0.clone(),
+                    color: default_style::SELECTION_MARQUEE_BORDER,
+                    image_mode: NodeImageMode::Sliced(TextureSlicer {
+                        border: BorderRect::all(MARQUEE_CORNER as f32),
+                        sides_scale_mode: SliceScaleMode::Tile { stretch_value: 1.0 },
+                        ..default()
+                    }),
+                    ..default()
+                },
+                GlobalZIndex(50),
+                Pickable::IGNORE,
+            ));
+        }
+    } else {
+        for entity in overlays {
+            commands.entity(entity).despawn();
+        }
+    }
 }
 
 /// Viewport-local `(min, max)` rectangle in render-target pixels for a
@@ -39,13 +126,31 @@ pub(crate) fn box_select_rect(
     vp_tf: &UiGlobalTransform,
     start: Vec2,
     current: Vec2,
-) -> (Vec2, Vec2) {
-    let map = ViewportRemap::new(camera, vp_computed, vp_tf);
-    let start_local = start - map.top_left;
-    let current_local = current - map.top_left;
-    let min = start_local.min(current_local) * map.remap;
-    let max = start_local.max(current_local) * map.remap;
-    (min, max)
+) -> Option<Rect> {
+    let (rect, map) = marquee_bounds(camera, vp_computed, vp_tf, start, current)?;
+    Some(Rect {
+        min: rect.min * map.remap,
+        max: rect.max * map.remap,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn marquee_clips_to_originating_viewport_in_either_drag_direction() {
+        let size = Vec2::new(100.0, 60.0);
+        let inside = Vec2::new(25.0, 40.0);
+        let outside = Vec2::new(120.0, -8.0);
+        let expected = Some(Rect::from_corners(
+            Vec2::new(25.0, 0.0),
+            Vec2::new(100.0, 40.0),
+        ));
+        assert_eq!(clip_marquee(inside, outside, size), expected);
+        assert_eq!(clip_marquee(outside, inside, size), expected);
+        assert_eq!(clip_marquee(outside, outside + Vec2::X, size), None);
+    }
 }
 
 /// Convert a window cursor position to camera-space viewport coordinates,

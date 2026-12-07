@@ -22,9 +22,10 @@ use jackdaw_api::prelude::*;
 use crate::brush::{BrushEditMode, BrushMeshCache, BrushSelection, BrushSubSelection, EditMode};
 use crate::viewport::ViewportCursor;
 use crate::viewport_select::cursor_dragged_past_threshold;
+use crate::viewport_util::{MarqueeTexture, sync_marquee};
 
 /// Marker for the brush box-select visual overlay node.
-#[derive(Component)]
+#[derive(Component, Default)]
 pub(crate) struct BrushBoxSelectOverlay;
 
 /// State for the edit-mode rubber-band box-select. Shares the
@@ -191,14 +192,14 @@ pub fn brush_box_select(
         };
     };
 
-    let (min, max) = crate::viewport_util::box_select_rect(
+    let rect = crate::viewport_util::box_select_rect(
         camera,
         vp_computed,
         vp_tf,
         box_state.start,
         box_state.current,
     );
-    let inside = |p: Vec2| p.x >= min.x && p.x <= max.x && p.y >= min.y && p.y <= max.y;
+    let inside = |p: Vec2| rect.is_some_and(|rect| rect.contains(p));
 
     // Recompute the live selection every frame from the captured base plus the
     // boxed elements, so the handles highlight in real time as the box moves
@@ -321,22 +322,14 @@ fn cancel_brush_box_select(
 pub(crate) fn update_brush_box_select_overlay(
     box_state: Res<BrushBoxSelectState>,
     overlay_query: Query<Entity, With<BrushBoxSelectOverlay>>,
+    vp: ViewportCursor,
+    texture: Res<MarqueeTexture>,
     mut commands: Commands,
 ) {
-    if box_state.active {
-        let node = (
-            BrushBoxSelectOverlay,
-            crate::viewport_util::marquee_node(box_state.start, box_state.current),
-        );
-
-        if let Some(entity) = overlay_query.iter().next() {
-            commands.entity(entity).insert(node);
-        } else {
-            commands.spawn(node);
-        }
-    } else {
-        for entity in &overlay_query {
-            commands.entity(entity).despawn();
-        }
-    }
+    let drag = box_state
+        .camera
+        .zip(box_state.viewport)
+        .filter(|_| box_state.active)
+        .map(|(camera, viewport)| (camera, viewport, box_state.start, box_state.current));
+    sync_marquee(drag, &vp, &overlay_query, &texture, &mut commands);
 }

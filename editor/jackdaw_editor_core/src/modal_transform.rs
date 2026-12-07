@@ -147,11 +147,13 @@ fn viewport_drag_detect(
     gizmo_hover: Res<GizmoHoverState>,
     mirror_plane_hover: Res<crate::brush::mirror_plane_overlay::MirrorPlaneHover>,
     mut drag_state: ResMut<ViewportDragState>,
-    (edit_mode, draw_state, terrain_edit_mode, active_modal): (
+    (edit_mode, draw_state, terrain_edit_mode, active_modal, pan, tool): (
         Res<crate::brush::EditMode>,
         Res<crate::draw_brush::DrawBrushState>,
         Res<crate::terrain_mode::TerrainEditMode>,
         jackdaw_api::prelude::ActiveModalQuery,
+        Res<crate::viewport_select::ViewportPan>,
+        Res<ActiveTool>,
     ),
     (mut ray_cast, parents, brushes, editor_entities): (
         MeshRayCast,
@@ -189,6 +191,9 @@ fn viewport_drag_detect(
     // Shift+click on a brush is always face interaction, not viewport drag
     // (follows TrenchBroom pattern: modifier keys define non-overlapping input contexts)
     let shift = keyboard.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
+    if pan.owns_press() || (*tool == ActiveTool::Select && shift) {
+        return;
+    }
     if shift
         && let Some(primary) = selection.primary()
         && brushes.contains(primary)

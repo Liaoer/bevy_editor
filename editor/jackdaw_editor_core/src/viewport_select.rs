@@ -1,12 +1,15 @@
 use crate::{
     EditorEntity,
+    active_tool::ActiveTool,
     brush::BrushMeshCache,
     brush_drag_ops::cursor_over_brush_face,
     gizmos::handle_gizmo_hover,
     schema_preview::SchemaPreview,
     selection::Selection,
     viewport::{InteractionGuards, SceneViewport, ViewportCursor},
-    viewport_util::window_to_viewport_cursor_for,
+    viewport_util::{
+        MarqueeTexture, init_marquee_texture, sync_marquee, window_to_viewport_cursor_for,
+    },
 };
 use bevy::input_focus::InputFocus;
 use bevy::ui::ui_transform::UiGlobalTransform;
@@ -17,24 +20,42 @@ use bevy::{
 use jackdaw_api::prelude::*;
 use jackdaw_scene_types::Brush;
 
+mod pan;
+pub(crate) use pan::ViewportPan;
+use pan::{clear_viewport_pan, update_viewport_pan};
+
 /// Marker for the box-select visual overlay node.
-#[derive(Component)]
+#[derive(Component, Default)]
 struct BoxSelectOverlay;
 
 pub struct ViewportSelectPlugin;
 
 impl Plugin for ViewportSelectPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<BoxSelectState>().add_systems(
-            Update,
-            (
-                handle_viewport_click.after(handle_gizmo_hover),
-                box_select_pending_trigger,
-                box_select_promote_pending.after(box_select_pending_trigger),
-                update_box_select_overlay,
+        app.init_resource::<BoxSelectState>()
+            .init_resource::<ViewportPan>()
+            .add_systems(Startup, init_marquee_texture)
+            .add_systems(OnExit(crate::AppState::Editor), clear_viewport_pan)
+            .add_systems(
+                Update,
+                clear_viewport_pan.run_if(not(crate::no_dialog_open)),
             )
-                .in_set(crate::EditorInteractionSystems),
-        );
+            .add_systems(
+                Update,
+                (
+                    update_viewport_pan
+                        .after(crate::viewport::update_active_viewport)
+                        .after(handle_gizmo_hover),
+                    handle_viewport_click.after(update_viewport_pan),
+                    box_select_pending_trigger.after(update_viewport_pan),
+                    box_select_promote_pending.after(box_select_pending_trigger),
+                )
+                    .in_set(crate::EditorInteractionSystems),
+            )
+            .add_systems(
+                PostUpdate,
+                update_box_select_overlay.before(bevy::ui::UiSystems::Layout),
+            );
     }
 }
 
@@ -67,6 +88,7 @@ fn escape_is_free(
     guide_gesture: Res<crate::ui_stage::GuideManipulation>,
     marquee: Res<crate::ui_stage::MarqueeSelect>,
     box_select: Res<BoxSelectState>,
+    pan: Res<ViewportPan>,
     menu_bar: Res<jackdaw_widgets::menu_bar::MenuBarState>,
     context_menu: Res<jackdaw_widgets::context_menu::ContextMenuState>,
     radial: Res<jackdaw_widgets::RadialMenuState>,
@@ -87,6 +109,7 @@ fn escape_is_free(
         || guide_gesture.position().is_some()
         || marquee.corners().is_some()
         || box_select.active
+        || pan.owns_press()
     {
         return false;
     }
@@ -129,7 +152,7 @@ pub struct BoxSelectState {
     pub start: Vec2,
     pub current: Vec2,
     /// Camera entity of the viewport the drag started in. Captured at
-    /// modal start so the operator keeps querying the same viewport
+    /// press time so the operator keeps querying the same viewport
     /// across frames even if the cursor wanders into a different one
     /// (multi-viewport setups).
     pub camera: Option<Entity>,
@@ -163,6 +186,7 @@ pub fn cursor_dragged_past_threshold(start: Vec2, current: Vec2) -> bool {
 pub(crate) fn handle_viewport_click(
     pointer: crate::modal_inputs::PointerInputs,
     keyboard: Res<ButtonInput<KeyCode>>,
+    (pan, tool): (Res<ViewportPan>, Res<ActiveTool>),
     vp: ViewportCursor,
     scene_entities: Query<(Entity, &GlobalTransform), (Without<EditorEntity>, With<Transform>)>,
     editor_entities: Query<(), With<EditorEntity>>,
@@ -185,7 +209,11 @@ pub(crate) fn handle_viewport_click(
     let just_finished_draw = *was_drawing && !drawing_now;
     *was_drawing = drawing_now;
 
-    if !pointer.pointer_primary_just_pressed()
+    let box_chord = *tool == ActiveTool::Select
+        && keyboard.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
+    let clicked =
+        pan.clicked || (pointer.pointer_primary_just_pressed() && !pan.owns_press() && !box_chord);
+    if !clicked
         || guards.is_any_interaction_active()
         || guards.gizmo_hover.hovered_axis.is_some()
         || just_finished_draw
@@ -312,7 +340,8 @@ pub(crate) fn handle_viewport_click(
     }
 }
 
-/// LMB-down records a pending box-select start position. The press
+/// Record a pending box-select origin at LMB-down. The Select tool uses
+/// Shift+LMB for this gesture because an unmodified drag pans the view. The press
 /// stays pending until either the cursor crosses
 /// [`BOX_SELECT_DRAG_THRESHOLD`] (promoted to active by
 /// [`box_select_promote_pending`]) or LMB releases without movement
@@ -326,6 +355,7 @@ pub(crate) fn handle_viewport_click(
 /// a frame later. See `cursor_over_brush_face`.
 fn box_select_pending_trigger(
     pointer: crate::modal_inputs::PointerInputs,
+    (pan, tool, keyboard): (Res<ViewportPan>, Res<ActiveTool>, Res<ButtonInput<KeyCode>>),
     vp: ViewportCursor,
     guards: InteractionGuards,
     mut box_state: ResMut<BoxSelectState>,
@@ -341,8 +371,12 @@ fn box_select_pending_trigger(
     if box_state.active
         || box_state.pending.is_some()
         || !pointer.pointer_primary_just_pressed()
+        || pan.owns_press()
+        || (*tool == ActiveTool::Select
+            && !keyboard.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]))
         || guards.is_any_interaction_active()
         || guards.gizmo_hover.hovered_axis.is_some()
+        || guards.terrain_edit_mode.brush_active()
     {
         return;
     }
@@ -381,6 +415,8 @@ fn box_select_pending_trigger(
     }
 
     box_state.pending = Some(cursor_pos);
+    box_state.camera = vp.camera_entity();
+    box_state.viewport = Some(viewport_entity);
 }
 
 /// Promotes a pending LMB-down to an active box-select once the
@@ -404,7 +440,7 @@ fn box_select_promote_pending(
     // An interaction that started in the same frame as the press
     // wouldn't have shown up in the trigger's guard check, but has by
     // now. Drop the pending press so we don't fight it.
-    if guards.is_any_interaction_active() {
+    if guards.is_any_interaction_active() || guards.viewport_drag.pending.is_some() {
         box_state.pending = None;
         return;
     }
@@ -423,7 +459,7 @@ fn box_select_promote_pending(
 #[operator(
     id = "selection.box_select",
     label = "Box Select",
-    description = "Drag a rectangle to select entities inside it.",
+    description = "Shift-drag a rectangle in the Select tool to select entities inside it.",
     modal = true,
     cancel = cancel_box_select,
 )]
@@ -438,26 +474,33 @@ pub fn box_select(
     mut commands: Commands,
     active: ActiveModalQuery,
 ) -> Option<OperatorResult> {
-    let cursor_pos = vp.cursor()?;
-
     if !active.is_modal_running() {
+        let cursor_pos = vp.cursor()?;
+        if box_state.pending.is_none() {
+            box_state.camera = vp.camera_entity();
+            box_state.viewport = vp.viewport_entity();
+        }
         // Honour the press-down position recorded by
         // `box_select_pending_trigger` so the rectangle anchors at
         // the original click rather than where the threshold tripped.
         box_state.activate(cursor_pos);
-        // Capture the viewport that owns this drag so subsequent
-        // frames keep referring to it even if the cursor wanders
-        // into a different viewport mid-drag.
-        box_state.camera = vp.camera_entity();
-        box_state.viewport = vp.viewport_entity();
         return Some(OperatorResult::Running);
     }
 
-    box_state.current = cursor_pos;
-    if !mouse.just_released(MouseButton::Left) {
+    if !vp.windows.single().is_ok_and(|window| window.focused) {
+        box_state.active = false;
+        return Some(OperatorResult::Finished);
+    }
+    if let Some(cursor_pos) = vp.cursor() {
+        box_state.current = cursor_pos;
+    }
+    if mouse.pressed(MouseButton::Left) {
         return Some(OperatorResult::Running);
     }
     box_state.active = false;
+    if !mouse.just_released(MouseButton::Left) {
+        return Some(OperatorResult::Finished);
+    }
 
     let Some(camera_entity) = box_state.camera else {
         return Some(OperatorResult::Finished);
@@ -471,13 +514,15 @@ pub fn box_select(
     let Some((vp_computed, vp_tf)) = vp.viewport_for(viewport_entity) else {
         return Some(OperatorResult::Finished);
     };
-    let (min, max) = crate::viewport_util::box_select_rect(
+    let Some(rect) = crate::viewport_util::box_select_rect(
         camera,
         vp_computed,
         vp_tf,
         box_state.start,
         box_state.current,
-    );
+    ) else {
+        return Some(OperatorResult::Finished);
+    };
 
     let selected: Vec<Entity> = scene_entities
         .iter()
@@ -488,8 +533,7 @@ pub fn box_select(
                 return None;
             }
             let screen = camera.world_to_viewport(cam_tf, tf.translation()).ok()?;
-            (screen.x >= min.x && screen.x <= max.x && screen.y >= min.y && screen.y <= max.y)
-                .then_some(entity)
+            rect.contains(screen).then_some(entity)
         })
         .collect();
 
@@ -507,24 +551,16 @@ fn cancel_box_select(mut box_state: ResMut<BoxSelectState>) {
 fn update_box_select_overlay(
     box_state: Res<BoxSelectState>,
     overlay_query: Query<Entity, With<BoxSelectOverlay>>,
+    vp: ViewportCursor,
+    texture: Res<MarqueeTexture>,
     mut commands: Commands,
 ) {
-    if box_state.active {
-        let node = (
-            BoxSelectOverlay,
-            crate::viewport_util::marquee_node(box_state.start, box_state.current),
-        );
-
-        if let Some(entity) = overlay_query.iter().next() {
-            commands.entity(entity).insert(node);
-        } else {
-            commands.spawn(node);
-        }
-    } else {
-        for entity in &overlay_query {
-            commands.entity(entity).despawn();
-        }
-    }
+    let drag = box_state
+        .camera
+        .zip(box_state.viewport)
+        .filter(|_| box_state.active)
+        .map(|(camera, viewport)| (camera, viewport, box_state.start, box_state.current));
+    sync_marquee(drag, &vp, &overlay_query, &texture, &mut commands);
 }
 
 /// Returns `true` when `entity` is a reference image with `locked = true`.
