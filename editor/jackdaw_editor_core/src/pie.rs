@@ -40,7 +40,6 @@ use crate::game_output::{GameOutput, OutputCapture, plain_line};
 use crate::pie_outbox::{GameOutbox, NodeEdit, OutboxSlot};
 use crate::play_scene::LaunchScene;
 use crate::project_build::BuildLoad;
-use crate::project_build::shim::ShimSpec;
 use crate::run_config::RunConfigs;
 use crate::worker_task::{WorkerOutcome, WorkerTask};
 
@@ -1467,15 +1466,8 @@ pub(crate) fn launch_instance(world: &mut World, key: InstanceKey, run: RunConfi
         pending.push(PendingSpawn { key, run, scene });
         return;
     }
-    let spec = match crate::project_build::shim_spec_for_project(&root) {
-        Ok(spec) => spec,
-        Err(error) => {
-            crate::project_build::report_unbuildable(world, &root, &error);
-            return;
-        }
-    };
     info!("PIE: building the game for {key}");
-    let (task, progress) = spawn_game_build(&root, spec, BuildLoad::Foreground);
+    let (task, progress) = spawn_game_build(&root, BuildLoad::Foreground);
     world.non_send_mut::<PieSession>().builds.insert(
         root,
         BuildState::Running {
@@ -1598,12 +1590,11 @@ pub(crate) fn failure_summary(
     }
 }
 
-/// Start the project's game build on the compute pool, returning the
-/// task and the progress sink the footer polls.
+/// Resolve and build the game's package on the compute pool. The editor
+/// can keep opening scenes while cargo waits for toolchains or dependencies.
 pub(crate) fn spawn_game_build(
     root: &Path,
-    spec: ShimSpec,
-    load: jackdaw_project_build::BuildLoad,
+    load: BuildLoad,
 ) -> (GameBuildTask, Arc<Mutex<BuildProgress>>) {
     let progress = Arc::new(Mutex::new(BuildProgress::default()));
     let sink = Arc::clone(&progress);
@@ -1613,7 +1604,14 @@ pub(crate) fn spawn_game_build(
     let cancelled = Arc::clone(&cancel);
     let task = AsyncComputeTaskPool::get().spawn(async move {
         if let Ok(mut p) = sink.lock() {
-            p.push_log("building the game".to_string());
+            p.push_log("Resolving the game package".to_string());
+        }
+        let spec = crate::project_build::shim_spec_for_project(&root).map_err(io::Error::other)?;
+        if cancelled.load(Ordering::Relaxed) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "build cancelled",
+            ));
         }
         // Stream live progress into the sink the footer bar and build log
         // read: per-crate counts drive the bar, diagnostics fill the log.
@@ -2163,6 +2161,10 @@ fn poll_builds(world: &mut World) {
                 *state = BuildState::Done(result.binary);
             }
             Some(Err(err)) => {
+                let reason = err.to_string();
+                let unresolved = err.get_ref().is_some_and(|cause| {
+                    cause.is::<crate::project_build::cargo_meta::ResolveError>()
+                });
                 let output = progress.lock().ok().map(|p| p.full_log.clone());
                 let project = root.file_name().map_or_else(
                     || root.display().to_string(),
@@ -2182,11 +2184,17 @@ fn poll_builds(world: &mut World) {
                 *state = BuildState::Failed { launch };
                 {
                     let mut status = world.resource_mut::<crate::build_status::BuildStatus>();
-                    status.state = crate::build_status::BuildState::Failed { at: Instant::now() };
-                    status.outcome = Some(err.to_string());
+                    status.state = if unresolved {
+                        crate::build_status::BuildState::Blocked {
+                            reason: reason.clone(),
+                        }
+                    } else {
+                        crate::build_status::BuildState::Failed { at: Instant::now() }
+                    };
+                    status.outcome = Some(reason.clone());
                     status.failed_log = output;
                 }
-                crate::status_bar::notify_error(world, err.to_string());
+                crate::status_bar::notify_error(world, reason);
             }
         }
     }

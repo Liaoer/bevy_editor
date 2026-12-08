@@ -58,13 +58,6 @@ pub struct PiePrebuildState {
     attempted: bool,
 }
 
-impl PiePrebuildState {
-    /// A scene-only open defers compilation until Play is requested.
-    pub fn skip_prebuild(&mut self) {
-        self.attempted = true;
-    }
-}
-
 /// Turns the open-time pre-build off when set to `0`, `false` or empty.
 pub const ENV_PIE_PREBUILD: &str = "JACKDAW_PIE_PREBUILD";
 
@@ -104,14 +97,15 @@ pub(crate) fn prebuild_play_target(world: &mut World) {
     let Some(root) = project_root(world) else {
         return;
     };
+    let manifest = project_manifest::ProjectManifest::read(&root);
     // A BSN manifest admits scene editing only. Do not run a Jackdaw SDK
     // build or load an existing extension when the project first opens.
-    if jackdaw_project_build::project_manifest::ProjectManifest::uses_bsn_compatibility(&root) {
+    if manifest.bsn_compatibility || project_manifest::ProjectManifest::uses_bsn_manifest(&root) {
         return;
     }
     // Loading an extension built in an earlier session compiles nothing, so
     // it does not wait on the pre-build setting.
-    if crate::extension_build::load_recorded_build(world, &root) {
+    if !manifest.native_pie && crate::extension_build::load_recorded_build(world, &root) {
         info!("PIE: loading the extension's last build, which is up to date");
         return;
     }
@@ -119,31 +113,17 @@ pub(crate) fn prebuild_play_target(world: &mut World) {
         info!("PIE: pre-build disabled; the first Play will compile the game");
         return;
     }
-    if crate::extension_build::is_extension_project(world, &root, false) {
+    if !manifest.native_pie && crate::extension_build::is_extension_project(world, &root, false) {
         info!("PIE: building the extension in the background to load it");
         crate::extension_build::start_extension_build(world, &root);
         return;
     }
-    let spec = match crate::project_build::shim_spec_for_project(&root) {
-        Ok(spec) => spec,
-        Err(error) => {
-            // Without a resolvable package there is nothing to compile,
-            // so the editor would otherwise open with an empty Add
-            // Component list and no explanation anywhere.
-            let reason = error.to_string();
-            warn!("PIE: cannot build {}: {reason}", root.display());
-            if let Some(mut status) = world.get_resource_mut::<BuildStatus>() {
-                status.state = crate::build_status::BuildState::Blocked { reason };
-            }
-            return;
-        }
-    };
     let mut session = world.non_send_mut::<PieSession>();
     if session.builds.contains_key(&root) {
         return; // already built or building (the user may have hit Play already)
     }
     info!("PIE: pre-building the game in the background for a fast first Play");
-    let (task, progress) = spawn_game_build(&root, spec, BuildLoad::Background);
+    let (task, progress) = spawn_game_build(&root, BuildLoad::Background);
     session.builds.insert(
         root,
         PieBuildState::Running {
@@ -236,15 +216,8 @@ pub(crate) fn spawn_project_build(world: &mut World, root: &Path, load: BuildLoa
     ) {
         return;
     }
-    let spec = match crate::project_build::shim_spec_for_project(root) {
-        Ok(spec) => spec,
-        Err(error) => {
-            report_unbuildable(world, root, &error);
-            return;
-        }
-    };
     info!("PIE: building the game");
-    let (task, progress) = spawn_game_build(root, spec, load);
+    let (task, progress) = spawn_game_build(root, load);
     world.non_send_mut::<PieSession>().builds.insert(
         root.to_path_buf(),
         PieBuildState::Running {
@@ -253,18 +226,6 @@ pub(crate) fn spawn_project_build(world: &mut World, root: &Path, load: BuildLoa
             progress,
         },
     );
-}
-
-/// Put the reason `root` cannot be built in front of the user. Cargo could
-/// not resolve the project, so nothing compiles, and a log line alone would
-/// leave Play or Rebuild doing nothing visible.
-pub(crate) fn report_unbuildable(world: &mut World, root: &Path, error: &impl std::fmt::Display) {
-    let reason = error.to_string();
-    warn!("PIE: cannot build {}: {reason}", root.display());
-    crate::status_bar::notify_error(world, format!("Cannot build the game: {reason}"));
-    if let Some(mut status) = world.get_resource_mut::<BuildStatus>() {
-        status.state = crate::build_status::BuildState::Blocked { reason };
-    }
 }
 
 /// While editing (not playing) and only when auto-build is enabled,
@@ -657,7 +618,7 @@ mod tests {
     use super::*;
 
     /// A world where `prebuild_play_target` would run, over a project root
-    /// naming no cargo package so nothing is actually spawned.
+    /// naming no cargo package so no compilation is run.
     fn world_ready_to_prebuild(prebuild: bool) -> World {
         let mut world = World::new();
         world.init_resource::<PiePrebuildState>();
@@ -691,13 +652,15 @@ mod tests {
 
     #[test]
     fn the_setting_on_reaches_the_build_attempt() {
+        bevy::tasks::AsyncComputeTaskPool::get_or_init(bevy::tasks::TaskPool::new);
         let mut world = world_ready_to_prebuild(true);
 
         prebuild_play_target(&mut world);
 
+        let root = &world.resource::<crate::project::ProjectRoot>().root;
         assert!(matches!(
-            world.resource::<BuildStatus>().state,
-            crate::build_status::BuildState::Blocked { .. }
+            world.non_send::<PieSession>().builds.get(root),
+            Some(PieBuildState::Running { .. })
         ));
     }
 

@@ -94,6 +94,51 @@ fn open_scene(app: &App) -> Option<PathBuf> {
 }
 
 #[test]
+fn native_pie_scene_opens_even_when_cargo_cannot_resolve_the_game() {
+    use jackdaw::build_status::{BuildState, BuildStatus};
+    use jackdaw_api::prelude::*;
+    use std::time::Duration;
+
+    let project = fixture_project();
+    let root = project.path();
+    write(&root.join("jackdaw.toml"), "native_pie = true\n");
+    write(
+        &root.join("Cargo.toml"),
+        "[package]\nname = \"fixture\"\nversion = \"invalid-version\"\n",
+    );
+    write(&root.join("src/lib.rs"), "");
+    let scene = dunce::canonicalize(root.join("assets/scene.bsn")).unwrap();
+    let mut app = util::editor_test_app_reading(&root.join("assets"));
+    let opened = app
+        .world_mut()
+        .operator("launcher.open_project")
+        .param("path", root.to_string_lossy().into_owned())
+        .call()
+        .unwrap();
+    assert_eq!(opened, OperatorResult::Finished);
+    util::update_until(
+        &mut app,
+        "the scene to open",
+        Duration::from_secs(10),
+        |app| open_scene(app).as_ref() == Some(&scene),
+    );
+    let rebuilt = app.world_mut().operator("project.build").call().unwrap();
+    assert_eq!(rebuilt, OperatorResult::Finished);
+    util::update_until(
+        &mut app,
+        "the build error",
+        Duration::from_secs(10),
+        |app| {
+            matches!(
+                app.world().resource::<BuildStatus>().state,
+                BuildState::Blocked { .. }
+            )
+        },
+    );
+    assert_eq!(open_scene(&app), Some(scene));
+}
+
+#[test]
 fn select_tool_pans_and_shift_drag_shows_a_marquee() {
     use bevy::{
         camera::{CameraProjection, RenderTargetInfo},
