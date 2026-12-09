@@ -36,6 +36,7 @@ dylib = ["jackdaw_editor_core/dylib"]
 embed-recipe = ["jackdaw_editor_core/embed-recipe"]
 
 [workspace]
+exclude = ["crates/jackdaw_animation_runtime"]
 members = [
     "crates/*",
     "integrations/builder",
@@ -72,7 +73,7 @@ version = "0.21.0-dev"
 rust-version = "1.97.1"
 
 [workspace.dependencies]
-bevy = { git = "https://github.com/bevyengine/bevy", branch = "main", features = [
+bevy = { version = "=0.20.0", features = [
     "bevy_feathers",
     "bevy_scene",
     "bevy_dev_tools",
@@ -112,7 +113,7 @@ jackdaw_material = { version = "0.21.0-dev", path = "crates/jackdaw_material" }
 jackdaw_surface = { version = "0.21.0-dev", path = "crates/jackdaw_surface" }
 jackdaw_node_graph = { version = "0.21.0-dev", path = "crates/jackdaw_node_graph" }
 jackdaw_animation = { version = "0.21.0-dev", path = "crates/jackdaw_animation" }
-jackdaw_animation_runtime = { version = "0.21.0-dev", path = "crates/jackdaw_animation_runtime" }
+bevy_animation_bsn = { git = "ssh://git@github.com/shallowman/bevy_animation_bsn.git", rev = "e86e38d3a2e22c4073349a729f9aa5b88ebac1fa", features = ["physics_avian"] }
 jackdaw_fuzzy = { version = "0.21.0-dev", path = "crates/jackdaw_fuzzy" }
 jackdaw_localization = { version = "0.21.0-dev", path = "crates/jackdaw_localization" }
 jackdaw_data_path = { version = "0.21.0-dev", path = "crates/jackdaw_data_path" }
@@ -159,6 +160,18 @@ fluent = "0.16"
 fluent_content = "0.0.5"
 unic-langid = { version = "0.9", features = ["macros"] }
 sys-locale = "0.3"
+
+# Keep git-sourced SDK crates on the engine used by the editor and Avian.
+[patch."https://github.com/bevyengine/bevy"]
+bevy = { version = "=0.20.0" }
+bevy_reflect = { version = "=0.20.0" }
+bevy_math = { version = "=0.20.0" }
+bevy_curve = { version = "=0.20.0" }
+bevy_shape = { version = "=0.20.0" }
+
+[patch."https://github.com/Liaoer/bevy_editor"]
+# The shared animation runtime uses the same BSN implementation as the editor.
+jackdaw_bsn = { path = "crates/jackdaw_bsn" }
 
 # Idiomatic Bevy code often triggers these lints, and the CI workflow treats them as errors.
 [workspace.lints.clippy]
@@ -215,7 +228,7 @@ jackdaw_uv.workspace = true
 jackdaw_surface.workspace = true
 jackdaw_node_graph.workspace = true
 jackdaw_animation.workspace = true
-jackdaw_animation_runtime.workspace = true
+bevy_animation_bsn.workspace = true
 jackdaw_multiplayer.workspace = true
 jackdaw_panels.workspace = true
 jackdaw_api.workspace = true

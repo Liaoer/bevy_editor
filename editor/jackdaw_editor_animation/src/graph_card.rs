@@ -2,7 +2,7 @@
 //! a rig can be pointed at, and the way from a set of clips to a graph.
 
 use bevy::prelude::*;
-use jackdaw_animation_runtime::{AnimationGraphRef, AnimationSet};
+use bevy_animation_bsn::{AnimationGraphRef, AnimationSet};
 use jackdaw_api::op::Operator as _;
 use jackdaw_feathers::{
     button::{ButtonOperatorCall, ButtonProps, ButtonSize, ButtonVariant, button},

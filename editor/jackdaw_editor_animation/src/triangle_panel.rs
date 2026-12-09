@@ -10,8 +10,8 @@ use bevy::{
     picking::events::{PointerCancel, PointerDrag, PointerDragEnd, PointerPress},
     prelude::*,
 };
-use jackdaw_animation_runtime::graph::{BlendPoint2d, BlendSpace2d};
-use jackdaw_animation_runtime::{
+use bevy_animation_bsn::graph::{BlendPoint2d, BlendSpace2d};
+use bevy_animation_bsn::{
     AnimationGraphBound, AnimationGraphPlayback, AnimationGraphRef, AnimationParams,
 };
 use jackdaw_api::{op::OperatorCommandsExt as _, prelude::*};
@@ -554,7 +554,7 @@ fn finish(
             let index=v.index;cmd.queue(move|world:&mut World|{
                 super::graph_doc::commit_graph_edit(world,"Move pose sample",|def| {
                     if let Some(node)=def.pose_graphs.iter_mut().find(|g|g.name==graph).and_then(|g|g.nodes.iter_mut().find(|n|n.id==id))
-                        && let jackdaw_animation_runtime::graph::pose::PoseNodeKind::Blend2d(points)=&mut node.kind
+                        && let bevy_animation_bsn::graph::pose::PoseNodeKind::Blend2d(points)=&mut node.kind
                         && let Some(point)=points.get_mut(index){point.position=value;}
                 });
             });return;
@@ -734,7 +734,7 @@ pub(super) fn plugin(app: &mut App) {
             (
                 layout,
                 draw_geometry,
-                live.after(jackdaw_animation_runtime::AnimationSetSystems),
+                live.after(bevy_animation_bsn::AnimationSetSystems),
             )
                 .chain()
                 .run_if(in_state(jackdaw_editor_core::AppState::Editor)),

@@ -5,6 +5,7 @@ use bevy::{
     asset::ReflectHandle,
     ecs::{
         archetype::{Archetype, ArchetypeId},
+        entity::{EntityGeneration, EntityIndex},
         reflect::ReflectComponent,
         world::EntityRef,
     },
@@ -35,7 +36,13 @@ pub struct RemoteEntity {
 pub fn entity_bits(value: &Value) -> Option<u64> {
     match value {
         Value::Number(number) => number.as_u64(),
-        Value::String(text) => text.parse::<Entity>().ok().map(Entity::to_bits),
+        Value::String(text) if text == "PLACEHOLDER" => Some(Entity::PLACEHOLDER.to_bits()),
+        Value::String(text) => {
+            let (index, generation) = text.split_once('v')?;
+            let index = EntityIndex::from_raw_u32(index.parse().ok()?)?;
+            let generation = EntityGeneration::from_bits(generation.parse().ok()?);
+            Some(Entity::from_index_and_generation(index, generation).to_bits())
+        }
         Value::Array(fields) => fields.first().and_then(entity_bits),
         Value::Object(fields) => fields.values().next().and_then(entity_bits),
         _ => None,
@@ -328,7 +335,7 @@ mod tests {
     fn an_entity_is_read_from_its_text_or_its_bits() {
         let entity = Entity::from_raw_u32(5).unwrap();
         let bits = entity.to_bits();
-        let text = serde_json::to_value(entity).unwrap();
+        let text = serde_json::json!(entity.to_string());
         assert_eq!(entity_bits(&text), Some(bits));
         assert_eq!(entity_bits(&serde_json::json!(bits)), Some(bits));
         assert_eq!(entity_bits(&serde_json::json!([text])), Some(bits));

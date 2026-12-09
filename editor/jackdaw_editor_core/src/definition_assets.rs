@@ -1392,7 +1392,7 @@ fn compiled_kinds() -> [AssetKind; 6] {
         AssetKind::compiled(
             ANIMATION_GRAPH_KIND,
             "Animation Graph",
-            <jackdaw_animation_runtime::graph::AnimationGraphDef as bevy::reflect::TypePath>::type_path(),
+            <bevy_animation_bsn::graph::AnimationGraphDef as bevy::reflect::TypePath>::type_path(),
         )
         .with_icon(Icon::Workflow),
         AssetKind::compiled(PREFAB_KIND, "Prefab", jackdaw_prefab::components::PREFAB_TYPE)

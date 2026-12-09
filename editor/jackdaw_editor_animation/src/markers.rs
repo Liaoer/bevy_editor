@@ -3,7 +3,7 @@
 //!
 //! A glTF clip is not an entity the document holds, so its markers cannot hang
 //! under it. They hang under a named child of the entity the clip plays on,
-//! which is the same row [`jackdaw_animation_runtime`] looks for in a running
+//! which is the same row [`bevy_animation_bsn`] looks for in a running
 //! game.
 
 use bevy::prelude::*;
@@ -11,7 +11,7 @@ use jackdaw_animation::{
     AnimationStop, ClipEvent, FiredClipEvents, ImportedClipView, SelectedClip, TimelineCursor,
     TimelineEngagement,
 };
-use jackdaw_animation_runtime::{AnimationEvent, ClipPass, ClipPlayhead, stands_for_clip};
+use bevy_animation_bsn::{AnimationEvent, ClipPass, ClipPlayhead, stands_for_clip};
 
 use crate::preview::AnimationPreview;
 use jackdaw_editor_core::status_bar::StatusNotice;
@@ -183,9 +183,9 @@ pub(super) fn plugin(app: &mut App) {
             write_shown_clip_playhead
                 .after(jackdaw_animation::sync_cursor_from_player)
                 .after(crate::preview::drive_preview_player)
-                .after(jackdaw_animation_runtime::write_clip_playheads)
-                .before(jackdaw_animation_runtime::fire_clip_events),
-            report_fired_clip_events.after(jackdaw_animation_runtime::fire_clip_events),
+                .after(bevy_animation_bsn::write_clip_playheads)
+                .before(bevy_animation_bsn::fire_clip_events),
+            report_fired_clip_events.after(bevy_animation_bsn::fire_clip_events),
         )
             .run_if(in_state(jackdaw_editor_core::AppState::Editor)),
     );

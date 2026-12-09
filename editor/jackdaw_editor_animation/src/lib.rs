@@ -10,6 +10,7 @@ pub mod anim_diamond;
 mod blend_edit;
 pub mod graph_card;
 pub mod graph_doc;
+mod graph_import;
 pub mod graph_ops;
 pub mod graph_window;
 pub mod keyframe_ops;
@@ -22,15 +23,18 @@ pub mod timeline_glue;
 pub mod timeline_ops;
 mod triangle_edit;
 mod triangle_panel;
+mod upstream_canvas;
+mod upstream_editor;
+mod upstream_graph;
 
 pub use graph_doc::AnimationGraphDoc;
-pub use pose_editor::PoseNodeId;
 pub use graph_window::{GRAPH_WINDOW_ID, animation_graph_window_content};
 pub use jackdaw_editor_core::animation_mode::{
     ANIMATION_EDITOR_EXTENSION_ID, AnimationLibrary, LibraryClip, LibraryDemand, LibraryFile,
     TIMELINE_WINDOW_ID, library,
 };
 pub use panel::{AnimationPanelState, AnimationPanelTab, animation_panel_content};
+pub use pose_editor::PoseNodeId;
 pub use preview::{AnimationPreview, PreviewMannequin};
 
 use bevy::prelude::*;
@@ -52,6 +56,8 @@ pub struct AnimationEditorPlugin;
 impl Plugin for AnimationEditorPlugin {
     fn build(&self, app: &mut App) {
         app.add_plugins((
+            graph_import::plugin,
+            upstream_editor::plugin,
             graph_window::plugin,
             markers::plugin,
             panel::plugin,
@@ -83,10 +89,10 @@ impl Plugin for AnimationEditorPlugin {
         let world = app.world_mut();
         {
             let mut cards = world.get_resource_or_init::<ComponentCardRegistry>();
-            cards.register_leading::<jackdaw_animation_runtime::AnimationGraphRef>(
+            cards.register_leading::<bevy_animation_bsn::AnimationGraphRef>(
                 graph_card::fill_graph_reference_picker,
             );
-            cards.register_leading::<jackdaw_animation_runtime::AnimationSet>(
+            cards.register_leading::<bevy_animation_bsn::AnimationSet>(
                 graph_card::fill_animation_set_actions,
             );
         }

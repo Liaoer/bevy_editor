@@ -5,7 +5,7 @@ use crate::util;
 
 use bevy::prelude::*;
 use jackdaw_animation::{ImportedClipView, SelectedClip};
-use jackdaw_animation_runtime::{AnimationEvent, ClipEvent};
+use bevy_animation_bsn::{AnimationEvent, ClipEvent};
 use jackdaw_api::prelude::*;
 use jackdaw_commands::CommandHistory;
 use jackdaw_scene_types::PropertyValue;
@@ -464,7 +464,7 @@ fn redo(app: &mut App) {
 /// belongs to, and the row has to hang under it rather than nowhere.
 #[test]
 fn a_set_whose_skeleton_spawns_later_still_owns_its_markers() {
-    use jackdaw_animation_runtime::AnimationSet;
+    use bevy_animation_bsn::AnimationSet;
 
     let mut app = editor_on_the_test_project();
     let actor = app

@@ -5,7 +5,7 @@
 use crate::util;
 
 use bevy::prelude::*;
-use jackdaw_animation_runtime::{
+use bevy_animation_bsn::{
     AnimationConditionOp, AnimationGraphDef, AnimationGraphRef, AnimationMotion, AnimationParams,
     parse_animation_graph,
 };
@@ -21,6 +21,11 @@ fn editor_in_a_fresh_project() -> (App, tempfile::TempDir) {
     let project = tempfile::tempdir().expect("a project directory");
     std::fs::create_dir_all(project.path().join("assets")).expect("an assets directory");
     let mut app = util::editor_test_app();
+    open_test_project(&mut app, &project);
+    (app, project)
+}
+
+fn open_test_project(app: &mut App, project: &tempfile::TempDir) {
     app.world_mut()
         .insert_resource(jackdaw_editor_core::project::ProjectRoot {
             root: project.path().to_path_buf(),
@@ -30,7 +35,6 @@ fn editor_in_a_fresh_project() -> (App, tempfile::TempDir) {
         .resource_mut::<NextState<jackdaw_editor_core::AppState>>()
         .set(jackdaw_editor_core::AppState::Editor);
     app.update();
-    (app, project)
 }
 
 #[track_caller]
@@ -104,6 +108,381 @@ fn saved_graph(app: &App, project: &tempfile::TempDir) -> AnimationGraphDef {
     let text = std::fs::read_to_string(&file).expect("the graph file was written");
     let registry = app.world().resource::<AppTypeRegistry>().read();
     parse_animation_graph(&text, &registry).expect("the graph file reads back")
+}
+
+#[test]
+fn graph_import_writes_a_runtime_readable_asset_without_overwriting() {
+    let (mut app, project) = editor_in_a_fresh_project();
+    let source_root = tempfile::tempdir().unwrap();
+    let source = source_root.path().join("hero.animgraph.bsb");
+    let def = AnimationGraphDef {
+        entry: "Idle".into(),
+        states: vec![bevy_animation_bsn::AnimationGraphState {
+            name: "Idle".into(),
+            ..default()
+        }],
+        ..default()
+    };
+    let text = jackdaw_editor_animation::graph_doc::graph_to_bsn(
+        &def,
+        &app.world().resource::<AppTypeRegistry>().read(),
+    );
+    std::fs::write(
+        &source,
+        jackdaw_bsn::document_bytes(&source, &text).unwrap(),
+    )
+    .unwrap();
+    let do_import = |app: &mut App| {
+        call(
+            app,
+            "animation.graph.import",
+            &[("path", PropertyValue::from(source.display().to_string()))],
+        );
+    };
+    do_import(&mut app);
+
+    let destination = project.path().join("assets/animation/hero.animgraph.bsn");
+    let bytes = std::fs::read(&destination).unwrap();
+    let imported = bevy_animation_bsn::graph::decode_animation_graph(
+        &bytes,
+        &destination,
+        &app.world().resource::<AppTypeRegistry>().read(),
+    )
+    .unwrap();
+    assert_eq!(imported, def);
+    assert_eq!(
+        app.world().resource::<AnimationGraphDoc>().path.as_deref(),
+        Some("animation/hero.animgraph.bsn"),
+    );
+
+    do_import(&mut app);
+    assert_eq!(std::fs::read(&destination).unwrap(), bytes);
+}
+
+#[test]
+fn upstream_graph_import_edit_and_preview_use_the_saved_bsn_definition() {
+    use bevy::world_serialization::WorldAssetRoot;
+    use bevy_animation_bsn::{AnimationGraphAsset, AnimationGraphPlayback, AnimationGraphSource};
+
+    let project = tempfile::tempdir().unwrap();
+    let upstream = tempfile::tempdir().unwrap();
+    let source_assets = upstream.path().join("assets");
+    std::fs::create_dir_all(source_assets.join("animation_graphs")).unwrap();
+    std::fs::create_dir_all(source_assets.join("animations")).unwrap();
+    let project_models = project.path().join("assets/jan");
+    std::fs::create_dir_all(&project_models).unwrap();
+    for entry in std::fs::read_dir(util::workspace_root().join("assets/jan")).unwrap() {
+        let entry = entry.unwrap();
+        std::fs::copy(entry.path(), project_models.join(entry.file_name())).unwrap();
+    }
+    let mut app = util::editor_test_app_with_assets(&project.path().join("assets"));
+    open_test_project(&mut app, &project);
+    let source = source_assets.join("animation_graphs/hero.animgraph.ron");
+    let fixture = r#"(
+        nodes: [
+            (id: "walk", name: "", inner: {
+                "bevy_animation_graph::builtin_nodes::ClipNode": (clip: "animations/walk.anim.ron"),
+            }),
+            (id: "run", name: "", inner: {
+                "bevy_animation_graph::builtin_nodes::ClipNode": (clip: "animations/run.anim.ron"),
+            }),
+            (id: "blend", name: "Move", inner: {
+                "bevy_animation_graph::builtin_nodes::BlendNode": (
+                    mode: LinearInterpolate, sync_mode: NoSync, use_bone_mask: false,
+                ),
+            }),
+            (id: "loop", name: "", inner: {
+                "bevy_animation_graph::builtin_nodes::LoopNode": (interpolation_period: 0.0),
+            }),
+        ],
+        edges_inverted: {
+            NodeData("blend", "pose_a"): NodeData("walk", "pose"),
+            NodeTime("blend", "time_a"): NodeTime("walk"),
+            NodeData("blend", "pose_b"): NodeData("run", "pose"),
+            NodeTime("blend", "time_b"): NodeTime("run"),
+            NodeData("blend", "factor"): InputData(Passthrough("speed")),
+            NodeData("loop", "pose"): NodeData("blend", "pose"),
+            NodeTime("loop", "time"): NodeTime("blend"),
+            OutputData("pose"): NodeData("loop", "pose"),
+            OutputTime: NodeTime("loop"),
+        },
+        default_data: { Passthrough("speed"): F32(0.25) },
+        editor_metadata: (node_positions: { "blend": (260.0, 180.0) }),
+    )"#;
+    for clip in ["walk", "run"] {
+        std::fs::write(
+            source_assets.join(format!("animations/{clip}.anim.ron")),
+            format!(
+                "(source: GltfNamed(path: \"jan/jan.gltf\", animation_name: \"{clip}\"), skeleton: \"jan.skn.ron\")"
+            ),
+        )
+        .unwrap();
+    }
+    let do_import = |app: &mut App| {
+        call(
+            app,
+            "animation.graph.import",
+            &[("path", source.display().to_string().into())],
+        );
+    };
+    let path = "animation/hero.animgraph.bsn";
+    let destination = project.path().join("assets").join(path);
+    std::fs::write(&source, fixture.replace("LoopNode", "FlipLRNode")).unwrap();
+    do_import(&mut app);
+    assert!(!destination.exists());
+    assert!(app.world().resource::<AnimationGraphDoc>().path.is_none());
+
+    std::fs::write(&source, fixture).unwrap();
+    do_import(&mut app);
+    assert!(jackdaw_editor_animation::graph_doc::graph_files(app.world()).contains(&path.into()));
+    let saved = jackdaw_editor_animation::graph_doc::read_graph_file(app.world(), path).unwrap();
+    assert_eq!(saved.entry, "Move");
+    assert_eq!(saved.states[0].position, Vec2::new(260.0, 180.0));
+    assert_eq!(saved.parameters[0].default, 0.25);
+    assert!(saved.states[0].looped);
+    let AnimationMotion::Blend1d { parameter, points } = &saved.states[0].motion else {
+        panic!("expected the imported two-clip blend");
+    };
+    assert_eq!(parameter, "speed");
+    assert_eq!(points[0].clip.clip, "walk");
+    assert_eq!(points[1].clip.clip, "run");
+
+    app.world_mut()
+        .spawn(jackdaw_editor_animation::animation_graph_window_content());
+    let scene = util::jan_scene(&mut app);
+    let rig = app
+        .world_mut()
+        .spawn((
+            WorldAssetRoot(scene),
+            Transform::default(),
+            AnimationGraphRef {
+                path: path.into(),
+                ..default()
+            },
+        ))
+        .id();
+    util::wait_for_jan_rigs(&mut app, &[rig], std::time::Duration::from_secs(15));
+    let original = app
+        .world()
+        .get::<AnimationGraphSource>(rig)
+        .unwrap()
+        .0
+        .clone();
+    util::select_graph_preview(&mut app, rig);
+
+    call(
+        &mut app,
+        "animation.graph.set_state",
+        &[("name", "Move".into()), ("rename", "Previewed".into())],
+    );
+    jackdaw_editor_core::testing::update_until(
+        &mut app,
+        "the imported rig drives the renamed state from the draft",
+        std::time::Duration::from_secs(15),
+        |app| {
+            app.world()
+                .get::<AnimationGraphPlayback>(rig)
+                .is_some_and(|playback| playback.state == "Previewed")
+        },
+    );
+    assert_ne!(
+        app.world().get::<AnimationGraphSource>(rig).unwrap().0,
+        original
+    );
+    assert_eq!(
+        app.world()
+            .resource::<Assets<AnimationGraphAsset>>()
+            .get(&original)
+            .unwrap()
+            .def,
+        saved,
+    );
+
+    call(&mut app, "animation.graph.save", &[]);
+    jackdaw_editor_core::testing::update_until(
+        &mut app,
+        "the draft hands the rig back to the reloaded BSN asset",
+        std::time::Duration::from_secs(15),
+        |app| {
+            let world = app.world();
+            world
+                .get::<AnimationGraphSource>(rig)
+                .is_some_and(|source| source.0 == original)
+                && world
+                    .resource::<Assets<AnimationGraphAsset>>()
+                    .get(&original)
+                    .is_some_and(|asset| asset.def.entry == "Previewed")
+        },
+    );
+    call(&mut app, "animation.graph.open", &[("path", path.into())]);
+    assert_eq!(
+        app.world().resource::<AnimationGraphDoc>().def.entry,
+        "Previewed"
+    );
+    assert_eq!(
+        app.world().resource::<AnimationGraphDoc>().def.states[0].motion,
+        saved.states[0].motion
+    );
+}
+
+#[test]
+fn native_pose_graph_uses_the_canvas_and_saves_a_registered_node() {
+    use bevy_animation_bsn::upstream::{
+        UpstreamAnimationDocument, UpstreamAssetKind,
+        engine::{
+            builtin_nodes::f32::add_f32::AddF32,
+            core::{
+                animation_graph::{
+                    AnimationGraph, GraphInputPin, SourcePin, TargetPin,
+                    serial::AnimationGraphDeserializer,
+                },
+                animation_graph_player::AnimationGraphPlayer,
+                edge_data::DataSpec,
+            },
+        },
+    };
+    use jackdaw_node_graph::{CanvasEdit, GraphEditDelegate, NodePalette};
+
+    let project = tempfile::tempdir().unwrap();
+    let assets = project.path().join("assets");
+    let models = assets.join("jan");
+    std::fs::create_dir_all(&models).unwrap();
+    for entry in std::fs::read_dir(util::workspace_root().join("assets/jan")).unwrap() {
+        let entry = entry.unwrap();
+        std::fs::copy(entry.path(), models.join(entry.file_name())).unwrap();
+    }
+    let mut app = util::editor_test_app_with_assets(&assets);
+    util::fixed_frame_clock(&mut app);
+    open_test_project(&mut app, &project);
+    let path = "pose.posegraph.bsn";
+    let file = assets.join(path);
+    {
+        let registry = app.world().resource::<AppTypeRegistry>().read();
+        let mut graph = AnimationGraph::new();
+        for (pin, value) in [("a", 2.0_f32), ("b", 3.0)] {
+            let pin = GraphInputPin::passthrough(pin);
+            graph.add_input_data(pin.clone(), DataSpec::F32);
+            graph.set_default_data(pin, value.into());
+        }
+        graph.add_output_data("result".into(), DataSpec::F32);
+        graph.add_edge(
+            SourcePin::InputData(GraphInputPin::passthrough("a")),
+            TargetPin::OutputData("result".into()),
+        );
+        let document = UpstreamAnimationDocument::from_graph(&graph, &registry).unwrap();
+        std::fs::write(&file, document.encode(&file, &registry).unwrap()).unwrap();
+        for (kind, filename, source) in [
+            (
+                UpstreamAssetKind::Skeleton,
+                "jan.skn.bsn",
+                r#"(source: Gltf(source: "jan/jan.gltf", label: "Scene0"))"#,
+            ),
+            (
+                UpstreamAssetKind::Scene,
+                "jan.animscn.bsn",
+                r#"(source: "jan/jan.gltf#Scene0", animation_graph: "pose.posegraph.bsn", skeleton: "jan.skn.bsn")"#,
+            ),
+        ] {
+            let file = assets.join(filename);
+            let document = UpstreamAnimationDocument::new(kind, source.to_owned()).unwrap();
+            std::fs::write(&file, document.encode(&file, &registry).unwrap()).unwrap();
+        }
+    }
+
+    app.world_mut()
+        .spawn(jackdaw_editor_animation::animation_graph_window_content());
+    call(&mut app, "animation.graph.open", &[("path", path.into())]);
+    jackdaw_editor_core::testing::update_until(
+        &mut app,
+        "the upstream graph canvas appears",
+        std::time::Duration::from_secs(15),
+        |app| {
+            let world = app.world_mut();
+            let mut canvases =
+                world.query_filtered::<Entity, (With<NodePalette>, With<GraphEditDelegate>)>();
+            canvases.iter(world).next().is_some()
+        },
+    );
+    let world = app.world_mut();
+    let mut canvases = world.query_filtered::<(Entity, &GraphEditDelegate), With<NodePalette>>();
+    let (root, delegate) = canvases.single(world).unwrap();
+    let edit = delegate.0;
+    let position = Vec2::new(21., 37.);
+    edit(
+        world,
+        root,
+        CanvasEdit::Add(AddF32::type_path().into(), position),
+    );
+    app.update();
+
+    for (from, output, to, input) in [
+        ("upstream.input", 0, AddF32::type_path(), 0),
+        ("upstream.input", 1, AddF32::type_path(), 1),
+        (AddF32::type_path(), 0, "upstream.output", 0),
+    ] {
+        let world = app.world_mut();
+        let (root, edit) = {
+            let mut canvases =
+                world.query_filtered::<(Entity, &GraphEditDelegate), With<NodePalette>>();
+            let (root, delegate) = canvases.single(world).unwrap();
+            (root, delegate.0)
+        };
+        let mut nodes = world.query::<(Entity, &ChildOf, &GraphNode)>();
+        let mut node = |kind| {
+            nodes
+                .iter(world)
+                .find(|(_, parent, node)| parent.parent() == root && node.node_type == kind)
+                .unwrap()
+                .0
+        };
+        let (source, target) = (node(from), node(to));
+        edit(
+            world,
+            root,
+            CanvasEdit::Connect(source, output, target, input),
+        );
+        app.update();
+    }
+    let saved_before_preview = std::fs::read(&file).unwrap();
+    call(
+        &mut app,
+        "animation.upstream.preview",
+        &[("scene", "jan.animscn.bsn".into())],
+    );
+    jackdaw_editor_core::testing::update_until(
+        &mut app,
+        "the preview evaluates the unsaved Add node",
+        std::time::Duration::from_secs(20),
+        |app| {
+            let world = app.world_mut();
+            let mut players = world.query::<&AnimationGraphPlayer>();
+            players.iter(world).any(|player| {
+                player
+                    .get_outputs()
+                    .get("result")
+                    .and_then(|value| value.as_f32().ok())
+                    == Some(5.0)
+            })
+        },
+    );
+    assert_eq!(std::fs::read(&file).unwrap(), saved_before_preview);
+    call(&mut app, "animation.graph.save", &[]);
+
+    let bytes = std::fs::read(&file).unwrap();
+    let document = UpstreamAnimationDocument::read(&bytes, &file).unwrap();
+    let serialized: AnimationGraphDeserializer = ron::from_str(document.source()).unwrap();
+    assert_eq!(serialized.nodes.len(), 1);
+    assert_eq!(serialized.edges_inverted.len(), 3);
+    assert!(document.source().contains(AddF32::type_path()));
+    assert_eq!(
+        serialized
+            .editor_metadata
+            .node_positions
+            .values()
+            .copied()
+            .next(),
+        Some(position)
+    );
 }
 
 #[test]
@@ -441,9 +820,7 @@ fn blend_points_round_trip_and_undo_one_threshold_change() {
 fn jan_preview_and_game_parameters_drive_the_same_walk_run_pose() {
     use bevy::animation::graph::{AnimationGraph, AnimationNodeType};
     use bevy::world_serialization::WorldAssetRoot;
-    use jackdaw_animation_runtime::{
-        AnimationGraphAsset, AnimationGraphBound, AnimationGraphSource,
-    };
+    use bevy_animation_bsn::{AnimationGraphAsset, AnimationGraphBound, AnimationGraphSource};
     let (mut app, project) = editor_in_a_fresh_project();
     util::fixed_frame_clock(&mut app);
     call(
@@ -552,7 +929,11 @@ fn jan_preview_and_game_parameters_drive_the_same_walk_run_pose() {
     };
     let preview = spawn("Preview Jan");
     let game = spawn("Game Jan");
-    util::wait_for_jan_rigs(&mut app, &[preview, game], std::time::Duration::from_secs(15));
+    util::wait_for_jan_rigs(
+        &mut app,
+        &[preview, game],
+        std::time::Duration::from_secs(15),
+    );
     jackdaw_editor_core::selection::select_only(app.world_mut(), preview);
     let gltf = app
         .world()
@@ -659,10 +1040,8 @@ fn jan_preview_and_game_parameters_drive_the_same_walk_run_pose() {
 #[test]
 fn jan_gait_sync_keeps_one_contact_clock_through_the_walk_run_crossover() {
     use bevy::{ecs::message::MessageCursor, world_serialization::WorldAssetRoot};
-    use jackdaw_animation_runtime::graph::{GaitFoot, GaitFootstep};
-    use jackdaw_animation_runtime::{
-        AnimationGraphAsset, AnimationGraphBound, AnimationGraphSource,
-    };
+    use bevy_animation_bsn::graph::{GaitFoot, GaitFootstep};
+    use bevy_animation_bsn::{AnimationGraphAsset, AnimationGraphBound, AnimationGraphSource};
     let (mut app, project) = editor_in_a_fresh_project();
     util::fixed_frame_clock(&mut app);
     let path = "animation/JanGait.animgraph.bsn";

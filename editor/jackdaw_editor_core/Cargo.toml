@@ -82,7 +82,7 @@ jackdaw_material.workspace = true
 jackdaw_surface.workspace = true
 jackdaw_node_graph.workspace = true
 jackdaw_animation.workspace = true
-jackdaw_animation_runtime.workspace = true
+bevy_animation_bsn.workspace = true
 # Optional, activated by the default-on `multiplayer` feature. Together
 # these bundle the editor-only networking authoring extension (proxy
 # reflection types + the toggleable networking extension) into the

@@ -5,15 +5,17 @@
 //! path.
 
 use bevy::prelude::*;
-use jackdaw_animation_runtime::{
-    AnimationCondition, AnimationGraphRef, AnimationGraphState, AnimationMotion,
-    AnimationParameterDef, AnimationParameterKind, AnimationParams, AnimationTransitionDef,
+use bevy_animation_bsn::{
+    AnimationCondition, AnimationGraphBound, AnimationGraphPlayback, AnimationGraphRef,
+    AnimationGraphSource, AnimationGraphState, AnimationMotion, AnimationParameterDef,
+    AnimationParameterKind, AnimationParams, AnimationSources, AnimationTransitionDef,
 };
 use jackdaw_api::prelude::*;
 
 use crate::graph_doc::{
-    AnimationGraphDoc, commit_graph_edit, condition_op_from_name, graph_path_for_name, new_graph,
-    open_graph, parameter, parameter_kind_from_name, parse_clip_ref, write_graph_file,
+    AnimationGraphDoc, commit_graph_edit, condition_op_from_name, graph_path_for_name,
+    install_graph, new_graph, open_graph, parameter, parameter_kind_from_name, parse_clip_ref,
+    read_graph_file, write_graph_file,
 };
 use crate::graph_window::graph_preview_target;
 
@@ -26,6 +28,8 @@ pub(crate) fn add_to_extension(ctx: &mut ExtensionContext) {
         .register_operator::<crate::blend_edit::EditBlendPointOp>()
         .register_operator::<AnimationGraphNewOp>()
         .register_operator::<AnimationGraphOpenOp>()
+        .register_operator::<crate::graph_import::AnimationGraphImportOp>()
+        .register_operator::<crate::upstream_editor::UpstreamPreviewOp>()
         .register_operator::<AnimationGraphSaveOp>()
         .register_operator::<AnimationGraphAddStateOp>()
         .register_operator::<AnimationGraphSetStateOp>()
@@ -111,7 +115,7 @@ pub(crate) fn animation_graph_open(
     id = "animation.graph.save", writes_disk = true,
     label = "Save Animation Graph",
     description = "Write the open graph back to the file it came from.",
-    is_available = a_graph_is_open,
+    is_available = can_save_animation,
     allows_undo = false
 )]
 pub(crate) fn animation_graph_save(
@@ -119,6 +123,16 @@ pub(crate) fn animation_graph_save(
     mut commands: Commands,
 ) -> OperatorResult {
     commands.queue(|world: &mut World| {
+        if world
+            .resource::<crate::upstream_editor::Workspace>()
+            .path
+            .is_some()
+        {
+            if let Err(error) = crate::upstream_editor::save(world) {
+                jackdaw_editor_core::status_bar::notify_error(world, error);
+            }
+            return;
+        }
         if let Some(file) = write_graph_file(world) {
             info!("Wrote {}", file.display());
         }
@@ -165,7 +179,7 @@ pub(crate) fn animation_graph_add_state(
             None => AnimationMotion::default(),
         };
         let named = wanted.clone().unwrap_or_else(|| match &motion {
-            AnimationMotion::PoseGraph(name)=>name.clone(),
+            AnimationMotion::PoseGraph(name) => name.clone(),
             AnimationMotion::Clip(clip) | AnimationMotion::SubtreeOverride { base: clip, .. } => {
                 clip.clip.clone()
             }
@@ -550,6 +564,32 @@ pub(crate) fn animation_graph_assign(
         else {
             return;
         };
+        let doc = world.resource::<AnimationGraphDoc>();
+        let definition = if doc.path.as_deref() == Some(&path) {
+            None
+        } else {
+            if doc.dirty {
+                jackdaw_editor_core::status_bar::notify_error(
+                    world,
+                    "Save the open animation graph before assigning another one.",
+                );
+                return;
+            }
+            let Some(definition) = read_graph_file(world, &path) else {
+                jackdaw_editor_core::status_bar::notify_error(
+                    world,
+                    format!("Could not open {path}"),
+                );
+                return;
+            };
+            Some(definition)
+        };
+        if !crate::upstream_editor::leave(world) {
+            return;
+        }
+        let changed = world
+            .get::<AnimationGraphRef>(entity)
+            .is_none_or(|reference| reference.path != path);
         if !jackdaw_editor_core::commands::field_edit_commit_on(
             world,
             entity,
@@ -560,12 +600,21 @@ pub(crate) fn animation_graph_assign(
             warn!("animation.graph.assign: the entity refused the graph path");
             return;
         }
-        if open_graph(world, &path) {
-            jackdaw_editor_core::open_window_in_default_area_if_absent(
-                world,
-                crate::graph_window::GRAPH_WINDOW_ID,
-            );
+        if changed {
+            world.entity_mut(entity).remove::<(
+                AnimationGraphSource,
+                AnimationGraphBound,
+                AnimationSources,
+                AnimationGraphPlayback,
+            )>();
         }
+        if let Some(definition) = definition {
+            install_graph(world, &path, definition, false);
+        }
+        jackdaw_editor_core::open_window_in_default_area_if_absent(
+            world,
+            crate::graph_window::GRAPH_WINDOW_ID,
+        );
     });
     Some(OperatorResult::Finished)
 }
@@ -597,7 +646,7 @@ fn convert_selected_set(world: &mut World) {
         return;
     };
     let Some(set) = world
-        .get::<jackdaw_animation_runtime::AnimationSet>(entity)
+        .get::<bevy_animation_bsn::AnimationSet>(entity)
         .cloned()
     else {
         return;
@@ -606,6 +655,9 @@ fn convert_selected_set(world: &mut World) {
         .get::<Name>(entity)
         .map(|name| name.as_str().to_string())
         .unwrap_or_else(|| "graph".to_string());
+    if !crate::upstream_editor::leave(world) {
+        return;
+    }
     let path = graph_path_for_name(&name);
     crate::graph_doc::install_graph(world, &path, set.to_graph(), true);
     if write_graph_file(world).is_none() {
@@ -643,12 +695,19 @@ fn a_graph_is_open(doc: Res<AnimationGraphDoc>) -> bool {
     doc.path.is_some()
 }
 
+fn can_save_animation(
+    doc: Res<AnimationGraphDoc>,
+    upstream: Res<crate::upstream_editor::Workspace>,
+) -> bool {
+    doc.path.is_some() || upstream.draft.is_some()
+}
+
 fn a_set_without_a_graph_is_selected(
     selection: Res<jackdaw_editor_core::selection::Selection>,
     sets: Query<
         (),
         (
-            With<jackdaw_animation_runtime::AnimationSet>,
+            With<bevy_animation_bsn::AnimationSet>,
             Without<AnimationGraphRef>,
         ),
     >,
@@ -686,7 +745,7 @@ fn parse_conditions(when: &str) -> Option<Vec<AnimationCondition>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jackdaw_animation_runtime::AnimationConditionOp;
+    use bevy_animation_bsn::AnimationConditionOp;
 
     #[test]
     fn a_condition_reads_its_parameter_operator_and_value() {

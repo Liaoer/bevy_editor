@@ -366,7 +366,7 @@ impl Plugin for JackdawPlugin {
         // Registers the authored animation types as well as playing them, so
         // a set survives a load in the same build that runs it.
         #[cfg(feature = "animation")]
-        app.add_plugins(jackdaw_animation_runtime::AnimationRuntimePlugin);
+        app.add_plugins(bevy_animation_bsn::AnimationRuntimePlugin);
 
         // When `JACKDAW_PIE` is set, open the ipc-channel link to the editor
         // and attach the PIE stream / control systems. A connect failure logs

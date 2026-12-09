@@ -3653,7 +3653,7 @@ fn panel_camera(app: &mut App, panel: Entity) -> Entity {
 /// Deliver one pointer event to `target` at a window position.
 fn pointer_at<E: Event>(app: &mut App, position: Vec2, event: impl FnOnce(Pointer) -> E)
 where
-    bevy::ecs::event::EventTriggerState<'static, E>: Default,
+    for<'a> E::Trigger<'a>: Default,
 {
     let window = app
         .world_mut()

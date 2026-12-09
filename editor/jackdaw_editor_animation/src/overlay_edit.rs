@@ -7,7 +7,7 @@ use crate::{
 };
 use bevy::prelude::*;
 use bevy::ui_widgets::Activate;
-use jackdaw_animation_runtime::{
+use bevy_animation_bsn::{
     AnimationClipRef, AnimationGraphBound, AnimationGraphState, AnimationMotion,
     AnimationParameterDef, AnimationParameterKind,
 };
@@ -125,7 +125,7 @@ fn configure(
                 at = next;
             }
         }
-        Some(jackdaw_animation_runtime::graph::BlendOverlay {
+        Some(bevy_animation_bsn::graph::BlendOverlay {
             clip: overlay,
             subtree: root,
             weight_parameter: param,
@@ -315,14 +315,14 @@ fn apply(
 pub(super) fn plugin(app: &mut App) {
     app.add_observer(apply).add_systems(
         Update,
-        sync_diagnostic.after(jackdaw_animation_runtime::AnimationSetSystems),
+        sync_diagnostic.after(bevy_animation_bsn::AnimationSetSystems),
     );
 }
 
 fn sync_diagnostic(
     doc: Res<AnimationGraphDoc>,
     selection: Res<jackdaw_editor_core::selection::Selection>,
-    rigs: Query<(Entity, &jackdaw_animation_runtime::AnimationGraphRef)>,
+    rigs: Query<(Entity, &bevy_animation_bsn::AnimationGraphRef)>,
     bindings: Query<&AnimationGraphBound>,
     mut labels: Query<(&LayerDiagnostic, &mut Text, &mut Node)>,
 ) {

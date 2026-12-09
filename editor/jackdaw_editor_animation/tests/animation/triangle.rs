@@ -9,7 +9,7 @@ use bevy::{
     window::{PrimaryWindow, WindowRef},
     world_serialization::WorldAssetRoot,
 };
-use jackdaw_animation_runtime::{
+use bevy_animation_bsn::{
     AnimationGraphBound, AnimationGraphRef, AnimationMotion, AnimationParams,
     AnimationRuntimePlugin,
 };

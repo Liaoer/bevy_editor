@@ -1022,7 +1022,7 @@ fn authored_text_self_update(
         if editable.is_added() {
             continue;
         }
-        let typed = editable.value().into_owned();
+        let typed = editable.value().to_string();
         if value.0 != typed {
             value.0.clone_from(&typed);
             commands.trigger(ValueChange {
@@ -1043,7 +1043,7 @@ fn authored_text_follows_value(
 ) {
     for (mut editable, value) in &mut inputs {
         let shown = editable.value();
-        if shown == value.0 {
+        if shown == value.0.as_str() {
             continue;
         }
         editable.editor_mut().set_text(&value.0);

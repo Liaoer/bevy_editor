@@ -6,7 +6,7 @@
 //! handed the same [`SheetRow`] list, and every row is the same height.
 
 use bevy::prelude::*;
-use jackdaw_animation_runtime::ClipEvent;
+use bevy_animation_bsn::ClipEvent;
 use jackdaw_feathers::button::{
     ButtonOperatorCall, ButtonProps, ButtonSize, ButtonVariant, button,
 };

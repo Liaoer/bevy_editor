@@ -8,7 +8,7 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/jbuehler23/jackdaw"
 
 [dependencies]
-bevy = { git = "https://github.com/bevyengine/bevy", branch = "main", default-features = false, features = [
+bevy = { version = "=0.20.0", default-features = false, features = [
     "reflect_auto_register",
     "std",
     "serialize",
@@ -51,7 +51,7 @@ jackdaw_camera_rig = { version = "0.21.0-dev", path = "../jackdaw_camera_rig", o
 jackdaw_terrain = { version = "0.21.0-dev", path = "../jackdaw_terrain", optional = true, default-features = false }
 # Authored animation sets: the state machine a rig plays and the binding step
 # that gives a body loaded from one file the clips exported in another.
-jackdaw_animation_runtime = { version = "0.21.0-dev", path = "../jackdaw_animation_runtime", optional = true }
+bevy_animation_bsn = { workspace = true, optional = true }
 # The sidecar decoder and the tileset asset with the chunk builder the editor
 # draws tilemaps with.
 jackdaw_tilemap = { version = "0.21.0-dev", path = "../jackdaw_tilemap", optional = true }
@@ -126,7 +126,7 @@ tilemap = [
 # file and `gltf_animation` is what puts them on the loaded file at all. Off by
 # default: a game with no rigs links neither.
 animation = [
-    "dep:jackdaw_animation_runtime",
+    "dep:bevy_animation_bsn",
     "bevy/bevy_animation",
     "bevy/bevy_gltf",
     "bevy/gltf_animation",
@@ -138,7 +138,7 @@ workspace = true
 [dev-dependencies]
 tempfile = "3"
 # The texture import tests write PNGs and decode them.
-bevy = { git = "https://github.com/bevyengine/bevy", branch = "main", default-features = false, features = ["png"] }
+bevy = { version = "=0.20.0", default-features = false, features = ["png"] }
 image.workspace = true
 # The cap the resolution tests drive the chain past.
 jackdaw_prefab = { version = "0.21.0-dev", path = "../jackdaw_prefab" }
@@ -147,7 +147,7 @@ jackdaw_prefab = { version = "0.21.0-dev", path = "../jackdaw_prefab" }
 jackdaw_terrain = { version = "0.21.0-dev", path = "../jackdaw_terrain" }
 # The animation test reads the components a loaded set spawned with. Optional
 # for the library, so the test target names it itself.
-jackdaw_animation_runtime = { version = "0.21.0-dev", path = "../jackdaw_animation_runtime" }
+bevy_animation_bsn.workspace = true
 # Tilemap tests write a sidecar and build the chunks they expect. Optional for
 # the library, so the test target names them itself.
 jackdaw_tilemap = { version = "0.21.0-dev", path = "../jackdaw_tilemap" }

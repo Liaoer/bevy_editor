@@ -32,7 +32,7 @@ pub use compile::{
     CompiledClip, clip_display_duration, compile_blend_graphs, compile_clips, max_keyframe_time,
 };
 pub use graph_owner::{LoanedPlayer, PlayerLoan, lend_player, return_player};
-pub use jackdaw_animation_runtime::ClipEvent;
+pub use bevy_animation_bsn::ClipEvent;
 pub use player::{
     ActiveClipBinding, AnimationPause, AnimationPlay, AnimationSeek, AnimationStop, TimelineCursor,
     TimelineEngagement, auto_bind_player, handle_pause, handle_play, handle_seek, handle_stop,

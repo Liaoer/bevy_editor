@@ -9,7 +9,7 @@ use crate::util;
 use bevy::animation::{AnimationPlayer, AnimationTargetId, graph::AnimationGraphHandle};
 use bevy::prelude::*;
 use jackdaw::animation::AnimationLibrary;
-use jackdaw_animation_runtime::{
+use bevy_animation_bsn::{
     AnimationSet, AnimationSetBound, AnimationState, AnimationStateDef,
 };
 use jackdaw_api::prelude::*;
