@@ -303,12 +303,12 @@ pub fn compare_project(root: &Path, manifest: &ProjectManifest) -> PinStatus {
     }
 }
 
-/// Check the supported stable-game/main-editor pairing without an SDK type boundary.
+/// Check a Bevy 0.20 game built separately from the editor and its SDK.
 pub fn check_native_pie_admission(root: &Path, manifest: &ProjectManifest) -> Result<(), String> {
     if !manifest.native_pie
         || manifest.bsn_compatibility
         || ProjectManifest::uses_bsn_manifest(root)
-        || crate::BEVY_VERSION != "main"
+        || !matches!(crate::BEVY_VERSION, "0.20" | "main")
         || manifest
             .jackdaw
             .bevy
@@ -317,7 +317,8 @@ pub fn check_native_pie_admission(root: &Path, manifest: &ProjectManifest) -> Re
         || declared_bevy_minor(root).as_deref() != Some("0.20")
     {
         return Err(
-            "native PIE compatibility requires a Bevy 0.20 game and a Bevy main editor".into(),
+            "native PIE compatibility requires a Bevy 0.20 game and a Bevy 0.20 or main editor"
+                .into(),
         );
     }
     crate::cargo_meta::check_native_pie_bevy_020(root, manifest)
@@ -608,6 +609,27 @@ bevy_rev = "3f2a1c9e"
     }
 
     #[test]
+    fn native_pie_with_bevy_020_reaches_game_binary_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"g\"\nversion = \"0.1.0\"\n\n[dependencies]\nbevy = \"0.20\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(root.join("src/lib.rs"), "").unwrap();
+        let manifest = ProjectManifest {
+            native_pie: true,
+            ..ProjectManifest::default()
+        };
+        assert_eq!(
+            check_native_pie_admission(root, &manifest).unwrap_err(),
+            "native PIE requires a game binary",
+        );
+    }
+
+    #[test]
     fn an_unpinned_project_on_the_supported_bevy_is_only_unpinned() {
         let dir = project(
             "current",
@@ -623,14 +645,13 @@ bevy_rev = "3f2a1c9e"
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A git or path bevy dependency states no version, so there is
-    /// nothing to compare and the open must not be blocked on a guess.
+    /// An unrecognized Bevy source with no version leaves the project unpinned.
     #[test]
     fn an_unpinned_project_with_no_stated_bevy_version_is_not_blocked() {
         let dir = project(
-            "git",
+            "unknown-source",
             "[package]\nname = \"g\"\nversion = \"0.1.0\"\n\n\
-             [dependencies]\nbevy = { git = \"https://github.com/bevyengine/bevy\" }\n",
+             [dependencies]\nbevy = { git = \"https://example.com/forked-bevy\" }\n",
         );
         assert_eq!(
             compare_project(&dir, &ProjectManifest::default()),

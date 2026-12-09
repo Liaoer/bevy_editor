@@ -15,6 +15,7 @@ use jackdaw_schema::{
 };
 
 use crate::build::{BuildEvent, ProjectBuildError, parse_build_line};
+use crate::project_manifest::ProjectManifest;
 use crate::shim::ShimSpec;
 
 /// A completed binary build.
@@ -154,15 +155,14 @@ pub fn build_project_binary_cancellable(
 ) -> Result<ProjectBinaryBuild, ProjectBuildError> {
     let target_dir = game_target_dir(jackdaw_dir);
     let root = jackdaw_dir.parent().unwrap_or(&spec.project_root);
-    let manifest = crate::project_manifest::ProjectManifest::read_checked(root)
-        .map_err(io::Error::other)?;
+    let manifest = ProjectManifest::read_checked(root).map_err(io::Error::other)?;
     let inherited_target = if manifest.native_pie {
-        let target = inherited_game_target()?.ok_or_else(|| {
-            io::Error::other("native PIE compatibility needs a managed Cargo target")
-        })?;
+        // A direct editor launch uses the project's private game target. Only
+        // an explicitly managed launch may share its Cargo target with Play.
+        let target = inherited_game_target()?;
         crate::project_manifest::check_native_pie_admission(root, &manifest)
             .map_err(io::Error::other)?;
-        Some(target)
+        target
     } else {
         None
     };
@@ -184,10 +184,13 @@ pub fn build_project_binary_cancellable(
         }
     }
 
-    let mut command = game_build_command(spec, &target_dir, load, inherited_target.is_some());
-    if manifest.native_pie {
-        manifest.apply_native_pie_features(&mut command);
-    }
+    let mut command = game_build_command(
+        spec,
+        &target_dir,
+        load,
+        inherited_target.is_some(),
+        &manifest,
+    );
     let binary = compile_binary(
         &mut command,
         &spec.package_name,
@@ -390,9 +393,15 @@ fn game_build_command(
     target_dir: &Path,
     load: BuildLoad,
     inherit_target: bool,
+    manifest: &ProjectManifest,
 ) -> Command {
     let profile = game_dependency_profile(&spec.project_root);
-    game_build_command_with(spec, target_dir, load, &profile, inherit_target)
+    let mut command = game_build_command_with(spec, target_dir, load, &profile, inherit_target);
+    if manifest.native_pie {
+        command.arg("--locked");
+        manifest.apply_native_pie_features(&mut command);
+    }
+    command
 }
 
 fn game_build_command_with(
@@ -406,8 +415,6 @@ fn game_build_command_with(
     command.arg("build").args(["-p", &spec.package_name]);
     if !inherit_target {
         command.arg("--target-dir").arg(target_dir);
-    } else {
-        command.arg("--locked");
     }
     for setting in profile {
         command.arg("--config").arg(setting);
@@ -834,7 +841,13 @@ mod tests {
             project_root: PathBuf::from("/game"),
             extension_type: None,
         };
-        let command = game_build_command(&spec, Path::new("/target"), BuildLoad::Foreground, false);
+        let command = game_build_command(
+            &spec,
+            Path::new("/target"),
+            BuildLoad::Foreground,
+            false,
+            &ProjectManifest::default(),
+        );
         let toolchain: Vec<_> = command
             .get_envs()
             .filter(|(key, _)| *key == "RUSTUP_TOOLCHAIN")
@@ -844,6 +857,45 @@ mod tests {
             [(std::ffi::OsStr::new("RUSTUP_TOOLCHAIN"), None)],
             "the editor's toolchain must be removed so the project's own applies"
         );
+    }
+
+    #[test]
+    fn native_pie_locks_the_game_graph_with_either_target() {
+        let dir = project_with_manifest(PLAIN);
+        let spec = ShimSpec {
+            package_name: "game".into(),
+            crate_name: "game".into(),
+            project_root: dir.path().to_path_buf(),
+            extension_type: None,
+        };
+        let manifest = ProjectManifest {
+            native_pie: true,
+            default_features: Some(false),
+            features: vec!["pie".into()],
+            ..Default::default()
+        };
+        let target = game_target_dir(&dir.path().join(".jackdaw"));
+        for inherit_target in [false, true] {
+            let command = game_build_command(
+                &spec,
+                &target,
+                BuildLoad::Foreground,
+                inherit_target,
+                &manifest,
+            );
+            let args: Vec<_> = command.get_args().collect();
+            assert!(args.iter().any(|arg| *arg == "--locked"));
+            assert!(args.iter().any(|arg| *arg == "--no-default-features"));
+            assert!(
+                args.windows(2)
+                    .any(|pair| pair[0] == "--features" && pair[1] == "pie")
+            );
+            assert_eq!(
+                args.windows(2)
+                    .any(|pair| pair[0] == "--target-dir" && pair[1] == target.as_os_str()),
+                !inherit_target
+            );
+        }
     }
 
     /// Locating the toolchain and the shared package cache is exactly

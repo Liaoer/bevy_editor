@@ -97,39 +97,45 @@ fn emit_build_source(manifest_dir: &Path, workspace: Option<&Path>, packaged: bo
 /// lockfile pins when Bevy comes from git, otherwise the minor the workspace
 /// version is anchored to.
 fn emit_bevy_source(workspace: Option<&Path>) {
-    let rev = workspace.and_then(|ws| {
+    let locked = workspace.and_then(|ws| {
         let lockfile = ws.join("Cargo.lock");
         println!("cargo:rerun-if-changed={}", lockfile.display());
-        locked_bevy_rev(&fs::read_to_string(lockfile).ok()?)
+        locked_bevy_source(&fs::read_to_string(lockfile).ok()?)
     });
-    let line = match &rev {
-        Some(rev) => {
-            println!("cargo:rustc-env=JACKDAW_BEVY_REV={rev}");
-            "main".to_string()
-        }
-        None => format!(
-            "{}.{}",
-            env::var("CARGO_PKG_VERSION_MAJOR").unwrap(),
-            env::var("CARGO_PKG_VERSION_MINOR").unwrap()
-        ),
-    };
+    let (line, rev) = locked.unwrap_or_else(|| {
+        (
+            format!(
+                "{}.{}",
+                env::var("CARGO_PKG_VERSION_MAJOR").unwrap(),
+                env::var("CARGO_PKG_VERSION_MINOR").unwrap()
+            ),
+            None,
+        )
+    });
+    if let Some(rev) = rev {
+        println!("cargo:rustc-env=JACKDAW_BEVY_REV={rev}");
+    }
     println!("cargo:rustc-env=JACKDAW_BEVY_LINE={line}");
 }
 
-/// The commit a lockfile pins the `bevy` package's git source to.
-fn locked_bevy_rev(lockfile: &str) -> Option<String> {
+/// The engine line and optional git commit of the resolved Bevy package.
+fn locked_bevy_source(lockfile: &str) -> Option<(String, Option<String>)> {
     let table: toml::Table = toml::from_str(lockfile).ok()?;
-    table
+    let package = table
         .get("package")?
         .as_array()?
         .iter()
         .filter_map(toml::Value::as_table)
-        .find(|package| package.get("name").and_then(toml::Value::as_str) == Some("bevy"))?
-        .get("source")?
-        .as_str()?
-        .strip_prefix("git+")?
-        .rsplit_once('#')
-        .map(|(_, rev)| rev.to_string())
+        .find(|package| package.get("name").and_then(toml::Value::as_str) == Some("bevy"))?;
+    if let Some(source) = package.get("source").and_then(toml::Value::as_str)
+        && let Some(git) = source.strip_prefix("git+")
+    {
+        let (_, rev) = git.rsplit_once('#')?;
+        return Some(("main".to_string(), Some(rev.to_string())));
+    }
+    let (major, rest) = package.get("version")?.as_str()?.split_once('.')?;
+    let (minor, _) = rest.split_once('.')?;
+    Some((format!("{major}.{minor}"), None))
 }
 
 /// Record the nightly this build is, which the nightly workflow names in
