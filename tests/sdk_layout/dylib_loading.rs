@@ -10,10 +10,7 @@
 
 use crate::util;
 
-use std::{
-    mem::ManuallyDrop,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 use bevy::prelude::*;
 use jackdaw_api_internal::lifecycle::ExtensionCatalog;
@@ -59,28 +56,17 @@ fn fixture_path() -> PathBuf {
 /// Headless `App` with an empty `DylibLoaderPlugin` wired in so
 /// `LoadedDylibs` exists but no on-disk directory is scanned.
 /// Tests drive loading explicitly via `load_from_path`.
-fn headless_app_with_empty_dylib_loader() -> LeakyApp {
-    let app = util::headless_app();
-    LeakyApp(ManuallyDrop::new(app))
-}
-
-/// Skip the `App`'s destructor. Dropping an `App` holding a cdylib-loaded
-/// extension runs `LoadedDylibs`' `dlclose` at an indeterminate moment relative
-/// to the `Extension` entity whose vtable lives inside that library, and if the
-/// library unloads first the drop glue segfaults.
-#[derive(Deref, DerefMut)]
-struct LeakyApp(ManuallyDrop<App>);
-
-impl Drop for LeakyApp {
-    fn drop(&mut self) {
-        // intentionally don't call `std::mem::drop(self.0)`!
-    }
+fn headless_app_with_empty_dylib_loader(dylibs: &LoadedDylibs) -> App {
+    let mut app = util::headless_app();
+    app.insert_resource(dylibs.clone());
+    app
 }
 
 #[test]
 fn load_from_path_registers_extension() {
     let path = fixture_path();
-    let mut app = headless_app_with_empty_dylib_loader();
+    let dylibs = LoadedDylibs::default();
+    let mut app = headless_app_with_empty_dylib_loader(&dylibs);
     app.finish();
     app.update();
 
@@ -100,7 +86,8 @@ fn load_from_path_registers_extension() {
 #[test]
 fn repeat_load_is_idempotent() {
     let path = fixture_path();
-    let mut app = headless_app_with_empty_dylib_loader();
+    let dylibs = LoadedDylibs::default();
+    let mut app = headless_app_with_empty_dylib_loader(&dylibs);
     app.finish();
     app.update();
 
@@ -117,6 +104,39 @@ fn repeat_load_is_idempotent() {
     // Both library handles are retained so any live function
     // pointers from either copy stay callable.
     assert_eq!(app.world().resource::<LoadedDylibs>().len(), 2);
+}
+
+#[cfg(windows)]
+#[test]
+fn extension_drops_before_the_library_is_unloaded() {
+    use libloading::os::windows::Library;
+
+    let temp = tempfile::tempdir().expect("create fixture directory");
+    let path = temp.path().join("jackdaw_shutdown_fixture.dll");
+    std::fs::copy(fixture_path(), &path).expect("isolate the DLL from other tests");
+
+    let dylibs = LoadedDylibs::default();
+    let mut app = headless_app_with_empty_dylib_loader(&dylibs);
+    app.finish();
+    app.update();
+    load_from_path(app.world_mut(), &path).expect("load shutdown fixture");
+
+    let drop_count = || {
+        let library = Library::open_already_loaded(&path).expect("fixture is still mapped");
+        // SAFETY: The fixture exports this exact C ABI and signature. The
+        // temporary reference protects only this call, never world teardown.
+        unsafe {
+            library
+                .get::<extern "C" fn() -> usize>(b"jackdaw_test_drop_count\0")
+                .expect("fixture drop counter")()
+        }
+    };
+    let before = drop_count();
+    app.world_mut().clear_all();
+    drop(app);
+    assert_eq!(drop_count(), before + 1);
+    drop(dylibs);
+    assert!(Library::open_already_loaded(&path).is_err());
 }
 
 #[test]
