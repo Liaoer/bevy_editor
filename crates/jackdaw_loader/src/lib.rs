@@ -11,10 +11,8 @@
 //! registers the extension through
 //! [`jackdaw_api_internal::lifecycle::register_dylib_extension`].
 //!
-//! Loaded libraries live in [`LoadedDylibs`] as long as the `App`
-//! lives. Unloading a library while systems still reference code
-//! inside it is UB, so libraries are only dropped when the `App` is
-//! destroyed.
+//! The editor keeps a clone of [`LoadedDylibs`] outside the `App` so
+//! extension code remains mapped through world and runner teardown.
 //!
 //! # Compatibility
 //!
@@ -32,6 +30,7 @@ pub mod quarantine;
 
 use std::panic::AssertUnwindSafe;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use bevy::prelude::*;
 use bevy::reflect::TypeRegistry;
@@ -100,13 +99,13 @@ pub fn register_library_types(
     }
 }
 
-/// Keeps `libloading::Library` handles alive for the lifetime of the
-/// `App`. The resource is inserted by [`DylibLoaderPlugin::build`]
-/// and never drained; dropping a `Library` while systems still
-/// reference its code is UB.
-#[derive(Resource, Default)]
+/// Holds native libraries until the last clone is dropped. The host must
+/// keep a clone outside the `App` until its runner and worlds have been
+/// destroyed, since world teardown can drop this resource before values
+/// whose destructors still point into an extension.
+#[derive(Resource, Clone, Default)]
 pub struct LoadedDylibs {
-    libs: Vec<libloading::Library>,
+    libs: Arc<Mutex<Vec<libloading::Library>>>,
 }
 
 #[derive(Resource, Default)]
@@ -114,11 +113,15 @@ struct PendingActivationGuards(Vec<quarantine::QuarantineGuard>);
 
 impl LoadedDylibs {
     pub fn len(&self) -> usize {
-        self.libs.len()
+        self.libs.lock().expect("loaded libraries lock").len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.libs.is_empty()
+        self.len() == 0
+    }
+
+    fn retain(&self, lib: libloading::Library) {
+        self.libs.lock().expect("loaded libraries lock").push(lib);
     }
 }
 
@@ -411,7 +414,7 @@ fn open_and_construct(
     let ctor: ExtensionCtor = match unsafe { lib.get::<ExtensionCtor>(EXTENSION_CTOR_SYMBOL) } {
         Ok(sym) => *sym,
         Err(_) => {
-            world.resource_mut::<LoadedDylibs>().libs.push(lib);
+            world.resource::<LoadedDylibs>().retain(lib);
             return Err(LoadError::NoExtensionEntry);
         }
     };
@@ -419,7 +422,7 @@ fn open_and_construct(
     if let Some(registry) = world.get_resource::<AppTypeRegistry>().cloned() {
         register_library_types(&lib, path, &mut registry.write());
     }
-    world.resource_mut::<LoadedDylibs>().libs.push(lib);
+    world.resource::<LoadedDylibs>().retain(lib);
 
     #[expect(
         clippy::disallowed_methods,

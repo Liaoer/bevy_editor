@@ -6,10 +6,25 @@
 //! dispatch needs the `dylib` feature plus `jackdaw_sdk` for type
 //! coherence and lives in a separate harness.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use bevy::prelude::*;
 use jackdaw_extension::prelude::*;
 
 pub struct TestFixtureExtension;
+
+static DROP_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+impl Drop for TestFixtureExtension {
+    fn drop(&mut self) {
+        DROP_COUNT.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn jackdaw_test_drop_count() -> usize {
+    DROP_COUNT.load(Ordering::Relaxed)
+}
 
 impl JackdawExtension for TestFixtureExtension {
     fn id(&self) -> String {

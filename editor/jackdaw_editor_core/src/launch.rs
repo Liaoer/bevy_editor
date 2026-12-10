@@ -187,7 +187,11 @@ pub fn run_with(commands: LaunchCommands, extend: impl FnOnce(&mut App)) -> AppE
         crate::editor_log::log_panics();
     }
 
+    // The runner can drop the World resource before other extension values.
+    // Keep the DLLs mapped through runner and App destruction, including unwind.
+    let loaded_dylibs = jackdaw_loader::LoadedDylibs::default();
     let mut app = App::new();
+    app.insert_resource(loaded_dylibs.clone());
     app.register_asset_source(
         bevy::asset::io::AssetSourceId::Default,
         jackdaw_runtime::texture_import::with_texture_imports(
@@ -215,6 +219,8 @@ pub fn run_with(commands: LaunchCommands, extend: impl FnOnce(&mut App)) -> AppE
     }
 
     let exit = app.run();
+    drop(app);
+    drop(loaded_dylibs);
 
     // Opening another project asks for a process rooted at it. The request outlives the
     // world, so it is honored here.
