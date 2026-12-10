@@ -213,7 +213,7 @@ impl LibraryDemand {
 fn index_animation_library(
     project: Option<Res<crate::project::ProjectRoot>>,
     sources: Query<Ref<jackdaw_scene_types::GltfSource>>,
-    sets: Query<Ref<bevy_animation_bsn::AnimationSet>>,
+    sets: Query<Ref<jackdaw_animation_runtime::AnimationSet>>,
     demand: Res<LibraryDemand>,
     mut scan: ResMut<LibraryScan>,
     mut library: ResMut<AnimationLibrary>,
@@ -441,7 +441,7 @@ mod tests {
         assert!(asked(&app, "models/barrel.glb"));
 
         app.world_mut()
-            .spawn(bevy_animation_bsn::AnimationSet {
+            .spawn(jackdaw_animation_runtime::AnimationSet {
                 sources: vec!["models/rig.glb".into()],
                 ..default()
             });

@@ -26,14 +26,11 @@ fn isolate_config_dir() {
 
 /// The editor with the animation editor, past its startup frame.
 pub fn editor_test_app() -> App {
-    editor_test_app_with_assets(&workspace_root().join("assets"))
-}
-
-pub fn editor_test_app_with_assets(assets: &std::path::Path) -> App {
     run_from_workspace_root();
     isolate_config_dir();
     jackdaw_editor_core::project::set_open_project_assets_dir(None);
-    jackdaw_editor_core::testing::editor_test_app_with(Some(assets), |app| {
+    let assets = workspace_root().join("assets");
+    jackdaw_editor_core::testing::editor_test_app_with(Some(&assets), |app| {
         app.add_plugins(jackdaw_editor_animation::AnimationEditorPlugin);
     })
 }
@@ -71,7 +68,7 @@ pub fn jan_scene(app: &mut App) -> Handle<bevy::world_serialization::WorldAsset>
 pub fn wait_for_jan_rigs(app: &mut App, rigs: &[Entity], limit: std::time::Duration) {
     use bevy::animation::{AnimatedBy, graph::AnimationGraphHandle};
     use bevy::world_serialization::{WorldInstance, WorldInstanceSpawner};
-    use bevy_animation_bsn::AnimationGraphBound;
+    use jackdaw_animation_runtime::AnimationGraphBound;
 
     jackdaw_editor_core::testing::update_until(
         app,

@@ -225,41 +225,7 @@ loads one through the asset server by the path it sits at.
 `assets/animation/<name>.animgraph.bsn` are only where a save
 with no folder in mind puts one.
 
-### Importing an animation graph
-
-Choose **Import graph** in the Animation panel's Graph tab. The editor opens
-the imported graph on the existing canvas and creates a new
-`assets/animation/<name>.animgraph.bsn` file. Assign the graph on a rig's
-`AnimationGraphRef` card to see edits on the rig before saving. **Save** writes
-the graph and reloads it for any rigs using the saved file.
-
-The importer accepts BSN text and binary graphs. It also translates a supported
-subset of `bevy_animation_graph_editor` exports ending in `.animgraph.ron`. It accepts
-named glTF clips, linear two-clip blends with independent timing and a float
-input, and an optional loop with a zero interpolation period. Keep the export
-and its `.anim.ron` clip descriptors under the upstream `assets` folder.
-Place the glTF models at the same assets-relative paths in the Jackdaw project.
-The importer reports unsupported nodes or settings before writing a graph.
-
-Choose **Import upstream** to keep the upstream evaluator and node types. Open
-the resulting `.posegraph.bsn` graph or `.fsm.bsn` state machine in the Graph
-window to edit nodes, wires, and transition settings. **Preview** takes the path
-of an upstream animated scene in the project. Use an `.animscn.ron` or
-`.animscn.bsn` asset that references the model, skeleton, and optional ragdoll.
-Enter a state label and choose **Play state** to send a transition event to the
-preview player. Open a `.rag.bsn` asset to edit its source and preview the draft
-ragdoll on the selected animated scene.
-Copy referenced upstream assets to their original paths relative to `assets/`.
-BSN versions of those dependencies can also be used when the references point
-to their new filenames.
-
-`bevy_animation_bsn` preserves the published `jackdaw_animation_runtime`
-reflection identifiers so older animation and scene files continue to load.
-
 ## Asset files in a game
-
-`UpstreamAnimationPlugin` registers the upstream animation document extensions
-with Bevy's `AssetServer`.
 
 The runtime reads the project's asset files itself: at startup it walks
 every document under the asset folder, in either form, takes the type

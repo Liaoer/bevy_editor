@@ -553,7 +553,7 @@ impl Plugin for EditorCorePlugin {
         .add_plugins(operator_tooltip::OperatorTooltipPlugin)
         .add_plugins(jackdaw_node_graph::NodeGraphPlugin)
         .add_plugins(jackdaw_animation::AnimationPlugin)
-        .add_plugins(bevy_animation_bsn::AnimationRuntimePlugin)
+        .add_plugins(jackdaw_animation_runtime::AnimationRuntimePlugin)
         .add_plugins(animation_mode::plugin)
         .add_plugins(windowing::WindowingPlugin)
         .add_plugins(jackdaw_panels::DockPlugin)

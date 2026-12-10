@@ -2208,7 +2208,7 @@ fn typed_names(world: &mut World, root: Entity) -> Vec<(TerrainNameField, String
         let mut stack = vec![holder];
         while let Some(entity) = stack.pop() {
             if let Some(text) = world.get::<bevy::text::EditableText>(entity) {
-                let name = text.value().to_string().trim().to_owned();
+                let name = text.value().trim().to_string();
                 if !name.is_empty() {
                     typed.push((field, name));
                 }

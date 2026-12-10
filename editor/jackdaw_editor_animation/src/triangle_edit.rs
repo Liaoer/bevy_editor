@@ -5,8 +5,8 @@ use crate::{
     graph_window::graph_preview_target,
 };
 use bevy::prelude::*;
-use bevy_animation_bsn::graph::{BlendPoint2d, BlendSpace2d};
-use bevy_animation_bsn::{
+use jackdaw_animation_runtime::graph::{BlendPoint2d, BlendSpace2d};
+use jackdaw_animation_runtime::{
     AnimationClipRef, AnimationMotion, AnimationParameterDef, AnimationParameterKind,
     AnimationParams,
 };
@@ -109,7 +109,7 @@ fn configure(world: &mut World, name: &str, x: Option<&str>, y: Option<&str>) {
             subtree,
             weight_parameter,
             ..
-        } => Some(bevy_animation_bsn::graph::BlendOverlay {
+        } => Some(jackdaw_animation_runtime::graph::BlendOverlay {
             clip: overlay.clone(),
             subtree: subtree.clone(),
             weight_parameter: weight_parameter.clone(),

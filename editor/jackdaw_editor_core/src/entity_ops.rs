@@ -3684,7 +3684,7 @@ pub(crate) fn animation_set_state(
     let state = params.as_str("state").map(str::to_string)?;
     commands.queue(move |world: &mut World| {
         if let Ok(mut entity) = world.get_entity_mut(entity) {
-            entity.insert(bevy_animation_bsn::AnimationState(state));
+            entity.insert(jackdaw_animation_runtime::AnimationState(state));
         }
     });
     Some(OperatorResult::Finished)

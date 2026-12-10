@@ -8,7 +8,7 @@ use bevy::asset::io::{AssetReaderError, AssetSourceBuilders, AssetSourceId};
 use bevy::asset::{AssetApp, AssetLoadError, AssetMode, AssetPlugin, LoadState};
 use bevy::prelude::*;
 use bevy::reflect::TypePath;
-use bevy_animation_bsn::{
+use jackdaw_animation_runtime::{
     AnimationGraphAsset, AnimationGraphDef, AnimationGraphLoader, register_animation_graph_types,
 };
 use jackdaw_runtime::{JackdawAssetSourcePlugin, JackdawPlugin, JackdawScene, JackdawSceneRoot};

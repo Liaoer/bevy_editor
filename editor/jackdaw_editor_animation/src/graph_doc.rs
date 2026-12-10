@@ -13,11 +13,11 @@ use std::path::{Path, PathBuf};
 
 use bevy::prelude::*;
 use bevy::reflect::TypeRegistry;
-pub use bevy_animation_bsn::graph::animation_graph_to_bsn as graph_to_bsn;
-use bevy_animation_bsn::{
+use jackdaw_animation_runtime::{
     AnimationClipRef, AnimationGraphDef, AnimationGraphState, AnimationMotion,
-    AnimationParameterDef, AnimationTransitionDef, graph::decode_animation_graph,
+    AnimationParameterDef, AnimationTransitionDef, parse_animation_graph,
 };
+use jackdaw_bsn::{BsnPatches, SceneBsnAst, component_to_bsn_patch, emit_scene};
 use jackdaw_commands::{CommandHistory, EditorCommand};
 use jackdaw_node_graph::{
     Connection, GraphCanvasView, GraphNode, NodeGraph, Terminal, TerminalDirection,
@@ -200,32 +200,34 @@ pub fn graph_files(world: &World) -> Vec<String> {
     paths
 }
 
+/// The graph text of a definition, in the shape the loader reads back.
+pub fn graph_to_bsn(def: &AnimationGraphDef, registry: &TypeRegistry) -> String {
+    let mut ast = SceneBsnAst::default();
+    let patch = component_to_bsn_patch(def.as_partial_reflect(), registry);
+    let patch_entity = ast.world.spawn(patch).id();
+    let root = ast.world.spawn(BsnPatches(vec![patch_entity])).id();
+    ast.add_to_roots(root);
+    emit_scene(&ast)
+}
+
 /// Read a graph file into a definition.
 pub fn read_graph_file(world: &World, path: &str) -> Option<AnimationGraphDef> {
     let file = graph_file_path(world.get_resource::<ProjectRoot>()?, path)?;
+    let text = match jackdaw_bsn::read_document_text(&file) {
+        Ok(text) => text,
+        Err(err) => {
+            warn!("could not read {}: {err}", file.display());
+            return None;
+        }
+    };
     let registry = world.resource::<AppTypeRegistry>().read();
-    match read_definition(&file, &registry) {
+    match parse_animation_graph(&text, &registry) {
         Ok(def) => Some(def),
         Err(err) => {
             warn!("could not read {}: {err}", file.display());
             None
         }
     }
-}
-
-pub(super) fn read_definition(
-    file: &Path,
-    registry: &TypeRegistry,
-) -> Result<AnimationGraphDef, String> {
-    let bytes = std::fs::read(file).map_err(|error| error.to_string())?;
-    decode_animation_graph(&bytes, file, registry).map_err(|error| error.to_string())
-}
-
-pub(super) fn graph_file_text(def: &AnimationGraphDef, registry: &TypeRegistry) -> String {
-    jackdaw_editor_core::asset_files::asset_file_text(
-        AnimationGraphDef::type_path(),
-        &graph_to_bsn(def, registry),
-    )
 }
 
 /// Write the open graph back to its file.
@@ -242,7 +244,11 @@ pub fn write_graph_file(world: &mut World) -> Option<PathBuf> {
     let file = graph_file_path(world.get_resource::<ProjectRoot>()?, &path)?;
     let text = {
         let registry = world.resource::<AppTypeRegistry>().read();
-        graph_file_text(&world.resource::<AnimationGraphDoc>().def, &registry)
+        let body = graph_to_bsn(&world.resource::<AnimationGraphDoc>().def, &registry);
+        jackdaw_editor_core::asset_files::asset_file_text(
+            <AnimationGraphDef as bevy::reflect::TypePath>::type_path(),
+            &body,
+        )
     };
     if let Err(err) = jackdaw_bsn::parse_emitted(&text) {
         warn!("could not write {}: {err}", file.display());
@@ -266,28 +272,11 @@ pub fn write_graph_file(world: &mut World) -> Option<PathBuf> {
         return None;
     }
     world.resource_mut::<AnimationGraphDoc>().dirty = false;
-    jackdaw_editor_core::definition_assets::entry_for_file(world, Path::new(&path));
-    jackdaw_editor_core::asset_index::note_written(world, &file);
-    if let Some(server) = world.get_resource::<AssetServer>() {
-        server.reload(path);
-    }
     Some(file)
 }
 
 /// Open a graph file on the canvas.
 pub fn open_graph(world: &mut World, path: &str) -> bool {
-    if crate::upstream_editor::is_bsn(Path::new(path)) {
-        return match crate::upstream_editor::open(world, path) {
-            Ok(()) => true,
-            Err(error) => {
-                jackdaw_editor_core::status_bar::notify_error(world, error);
-                false
-            }
-        };
-    }
-    if !crate::upstream_editor::leave(world) {
-        return false;
-    }
     let Some(def) = read_graph_file(world, path) else {
         return false;
     };
@@ -297,9 +286,6 @@ pub fn open_graph(world: &mut World, path: &str) -> bool {
 
 /// Start a graph of this name, and write the empty file it saves to.
 pub fn new_graph(world: &mut World, name: &str) -> Option<String> {
-    if !crate::upstream_editor::leave(world) {
-        return None;
-    }
     let path = graph_path_for_name(name);
     install_graph(world, &path, AnimationGraphDef::default(), true);
     write_graph_file(world)?;
@@ -979,8 +965,8 @@ pub fn transition_summary(transition: &AnimationTransitionDef) -> String {
 }
 
 /// The spelling of an operator a condition is written with.
-pub fn condition_op_name(op: bevy_animation_bsn::AnimationConditionOp) -> &'static str {
-    use bevy_animation_bsn::AnimationConditionOp as Op;
+pub fn condition_op_name(op: jackdaw_animation_runtime::AnimationConditionOp) -> &'static str {
+    use jackdaw_animation_runtime::AnimationConditionOp as Op;
     match op {
         Op::Greater => ">",
         Op::GreaterOrEqual => ">=",
@@ -992,8 +978,10 @@ pub fn condition_op_name(op: bevy_animation_bsn::AnimationConditionOp) -> &'stat
 }
 
 /// The operator an authored condition spells.
-pub fn condition_op_from_name(name: &str) -> Option<bevy_animation_bsn::AnimationConditionOp> {
-    use bevy_animation_bsn::AnimationConditionOp as Op;
+pub fn condition_op_from_name(
+    name: &str,
+) -> Option<jackdaw_animation_runtime::AnimationConditionOp> {
+    use jackdaw_animation_runtime::AnimationConditionOp as Op;
     Some(match name {
         ">" => Op::Greater,
         ">=" => Op::GreaterOrEqual,
@@ -1013,8 +1001,10 @@ fn trim_float(value: f32) -> String {
 }
 
 /// The parameter kind an operator names.
-pub fn parameter_kind_from_name(name: &str) -> Option<bevy_animation_bsn::AnimationParameterKind> {
-    use bevy_animation_bsn::AnimationParameterKind as Kind;
+pub fn parameter_kind_from_name(
+    name: &str,
+) -> Option<jackdaw_animation_runtime::AnimationParameterKind> {
+    use jackdaw_animation_runtime::AnimationParameterKind as Kind;
     Some(match name {
         "float" => Kind::Float,
         "bool" => Kind::Bool,
@@ -1032,12 +1022,6 @@ pub fn parameter<'a>(def: &'a AnimationGraphDef, name: &str) -> Option<&'a Anima
 
 /// The edit a migration would write over in the open animation graph.
 pub(crate) fn unsaved_graph_edit(world: &World) -> Option<&'static str> {
-    if world
-        .get_resource::<crate::upstream_editor::Workspace>()
-        .is_some_and(|state| state.dirty)
-    {
-        return Some("The upstream animation has unsaved edits.");
-    }
     world
         .get_resource::<AnimationGraphDoc>()
         .is_some_and(|doc| doc.dirty)

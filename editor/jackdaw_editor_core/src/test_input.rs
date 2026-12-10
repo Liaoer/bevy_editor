@@ -25,9 +25,10 @@ use bevy::{
         mouse::{MouseButtonInput, MouseScrollUnit, MouseWheel},
         touch::TouchPhase,
     },
+    math::DVec2,
     picking::PickingSystems,
     prelude::*,
-    window::{CursorMoved, PrimaryWindow, WindowEvent},
+    window::{PrimaryWindow, RawCursorMoved, WindowEvent},
 };
 use jackdaw_api::prelude::*;
 use jackdaw_api_internal::keymap::key_code_from_name;
@@ -162,19 +163,19 @@ fn drive_synthetic_input(world: &mut World) {
     }
 }
 
-/// Deliver a window event and its typed input message as `bevy_winit` does.
+/// Deliver one event the way `bevy_winit` does: as a [`WindowEvent`], which
+/// `bevy_window` splits into its own message stream and uses to move the
+/// window's cursor.
 fn emit(world: &mut World, window: Entity, event: Emit) {
     let event = match event {
         Emit::Cursor(logical) => {
-            let Some(mut win) = world.get_mut::<Window>(window) else {
+            let Some(win) = world.get::<Window>(window) else {
                 return;
             };
-            let delta = win.cursor_position().map(|position| logical - position);
-            win.set_cursor_position(Some(logical));
-            WindowEvent::CursorMoved(CursorMoved {
+            let scale = f64::from(win.resolution.scale_factor());
+            WindowEvent::CursorMoved(RawCursorMoved {
                 window,
-                position: logical,
-                delta,
+                physical_position: DVec2::new(f64::from(logical.x), f64::from(logical.y)) * scale,
             })
         }
         Emit::Button { button, state } => WindowEvent::MouseButtonInput(MouseButtonInput {
@@ -203,21 +204,6 @@ fn emit(world: &mut World, window: Entity, event: Emit) {
             window,
         }),
     };
-    match &event {
-        WindowEvent::CursorMoved(event) => {
-            world.write_message(event.clone());
-        }
-        WindowEvent::MouseButtonInput(event) => {
-            world.write_message(*event);
-        }
-        WindowEvent::MouseWheel(event) => {
-            world.write_message(*event);
-        }
-        WindowEvent::KeyboardInput(event) => {
-            world.write_message(event.clone());
-        }
-        _ => {}
-    }
     world.write_message(event);
 }
 

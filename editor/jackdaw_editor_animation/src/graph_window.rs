@@ -9,7 +9,7 @@ use bevy::feathers::theme::ThemedText;
 use bevy::prelude::*;
 use bevy::ui::Checked;
 use bevy::ui_widgets::{SliderValue, ValueChange};
-use bevy_animation_bsn::{
+use jackdaw_animation_runtime::{
     AnimationGraphPlayback, AnimationGraphRef, AnimationGraphState, AnimationMotion,
     AnimationParameterKind, AnimationParams,
 };
@@ -161,8 +161,6 @@ pub fn animation_graph_window_content() -> impl Bundle {
         jackdaw_feathers::scroll::scroll_area(),
         children![
             (GraphToolbar, strip_node()),
-            (crate::upstream_editor::Toolbar, strip_node()),
-            (crate::upstream_canvas::Properties, strip_node()),
             (GraphParameterStrip, strip_node()),
             (GraphStateStrip, strip_node()),
             (crate::pose_editor::Inspector, strip_node()),
@@ -233,13 +231,12 @@ fn toggle_pose_inspector(
 }
 fn build_graph_canvas(
     workspace: Res<crate::pose_editor::Workspace>,
-    upstream: Res<crate::upstream_editor::Workspace>,
     mut commands: Commands,
     doc: Res<AnimationGraphDoc>,
     hosts: Query<(Entity, Option<&Children>), With<GraphCanvasHost>>,
     worlds: Query<&GraphCanvasWorld>,
 ) {
-    let target = upstream.root.or(workspace.root).or(doc.graph);
+    let target = workspace.root.or(doc.graph);
     let showing = worlds.iter().any(|world| Some(world.graph) == target);
     for (host, children) in &hosts {
         match target {
@@ -274,7 +271,6 @@ fn build_graph_canvas(
 /// What the toolbar was last drawn for.
 #[derive(PartialEq)]
 struct ToolbarSignature {
-    upstream: bool,
     path: Option<String>,
     entry: String,
     dirty: bool,
@@ -285,11 +281,9 @@ fn update_graph_toolbar(
     mut commands: Commands,
     doc: Res<AnimationGraphDoc>,
     bars: Query<(Entity, Option<&Children>), With<GraphToolbar>>,
-    upstream: Res<crate::upstream_editor::Workspace>,
     mut last: Local<Option<ToolbarSignature>>,
 ) {
     let signature = ToolbarSignature {
-        upstream: upstream.path.is_some(),
         path: doc.path.clone(),
         entry: doc.def.entry.clone(),
         dirty: doc.dirty,
@@ -302,9 +296,6 @@ fn update_graph_toolbar(
 
     for (bar, children) in &bars {
         despawn_children(&mut commands, children);
-        if upstream.path.is_some() {
-            continue;
-        }
         let title = match &doc.path {
             Some(path) if doc.dirty => format!("{path} (unsaved)"),
             Some(path) => path.clone(),
@@ -460,11 +451,19 @@ fn update_parameter_strip(
         if doc.path.is_none() {
             continue;
         }
+        if doc.def.parameters.is_empty() {
+            hint(
+                &mut commands,
+                strip,
+                "This graph declares no parameters yet.",
+            );
+            continue;
+        }
         hint(
             &mut commands,
             strip,
             &signature.target.as_ref().map_or_else(
-                || "Assign this graph to a rig to preview it".to_owned(),
+                || "No preview rig".to_owned(),
                 |(_, name)| format!("Preview: {name}"),
             ),
         );
@@ -617,7 +616,7 @@ fn sync_applied_weight(
     rigs: Query<(Entity, &AnimationGraphRef)>,
     live: Query<(
         &AnimationGraphPlayback,
-        &bevy_animation_bsn::AnimationGraphBound,
+        &jackdaw_animation_runtime::AnimationGraphBound,
     )>,
     players: Query<(&AnimationPlayer, &AnimationGraphHandle)>,
     mut labels: Query<(&AppliedWeight, &mut Text)>,
@@ -782,7 +781,7 @@ struct BlendNumberField {
 struct ContactField {
     state: String,
     index: usize,
-    contacts: bevy_animation_bsn::graph::GaitContacts,
+    contacts: jackdaw_animation_runtime::graph::GaitContacts,
     left: bool,
 }
 
@@ -1337,13 +1336,12 @@ pub(super) fn plugin(app: &mut App) {
                 crate::graph_doc::read_canvas_back,
                 crate::graph_doc::reconcile_canvas,
                 crate::pose_editor::sync,
-                crate::upstream_editor::sync,
                 toggle_pose_inspector,
                 build_graph_canvas,
                 update_graph_toolbar,
                 update_parameter_strip,
-                sync_applied_weight.after(bevy_animation_bsn::AnimationSetSystems),
-                sync_layer_sliders.after(bevy_animation_bsn::AnimationSetSystems),
+                sync_applied_weight.after(jackdaw_animation_runtime::AnimationSetSystems),
+                sync_layer_sliders.after(jackdaw_animation_runtime::AnimationSetSystems),
                 update_state_strip,
                 fill_state_node_bodies,
                 update_transition_labels,
@@ -1358,7 +1356,7 @@ pub(super) fn plugin(app: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bevy_animation_bsn::AnimationGraphTransition;
+    use jackdaw_animation_runtime::AnimationGraphTransition;
 
     #[test]
     fn the_highlight_names_the_state_the_rig_is_in() {

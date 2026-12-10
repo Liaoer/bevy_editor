@@ -6,7 +6,7 @@
 
 use bevy::prelude::*;
 use bevy::reflect::TypePath;
-use bevy_animation_bsn::{AnimationSet, AnimationStateDef};
+use jackdaw_animation_runtime::{AnimationSet, AnimationStateDef};
 use jackdaw_api::prelude::*;
 use jackdaw_feathers::{
     button::{
@@ -802,17 +802,6 @@ fn spawn_graph_tab(commands: &mut Commands, body: Entity, state: &AnimationPanel
         ChildOf(toolbar),
     ));
     commands.spawn((
-        button(ButtonProps::new("Import graph").with_variant(ButtonVariant::Default)),
-        ButtonOperatorCall::new(crate::graph_import::AnimationGraphImportOp::ID),
-        ChildOf(toolbar),
-    ));
-    commands.spawn((
-        button(ButtonProps::new("Import upstream").with_variant(ButtonVariant::Default)),
-        ButtonOperatorCall::new(crate::graph_import::AnimationGraphImportOp::ID)
-            .with_param("upstream", true),
-        ChildOf(toolbar),
-    ));
-    commands.spawn((
         AnimationGraphList,
         Node {
             flex_grow: 1.0,
@@ -844,23 +833,16 @@ fn update_graph_list(
         return;
     }
     let open = doc.path.clone().unwrap_or_default();
-    if last.as_ref() == Some(&open)
-        && index.as_ref().is_none_or(|index| !index.is_changed())
-        && all_filled(&lists)
-    {
+    if last.as_ref() == Some(&open) && all_filled(&lists) {
         return;
     }
     *last = Some(open.clone());
 
     let mut files = index
-        .as_ref()
         .map(|index| {
             index.paths_of_kind(jackdaw_editor_core::definition_assets::ANIMATION_GRAPH_KIND)
         })
         .unwrap_or_default();
-    if let Some(index) = &index {
-        files.extend(index.paths_of_kind(crate::upstream_editor::ASSET_KIND));
-    }
     files.sort();
     for (list, children) in &lists {
         despawn_children(&mut commands, children);

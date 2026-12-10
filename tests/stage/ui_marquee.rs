@@ -131,7 +131,7 @@ fn screen_position_of(app: &mut App, panel: Entity, authored: Vec2) -> Vec2 {
 
 fn pointer_at<E: Event>(app: &mut App, position: Vec2, event: impl FnOnce(Pointer) -> E)
 where
-    for<'a> E::Trigger<'a>: Default,
+    bevy::ecs::event::EventTriggerState<'static, E>: Default,
 {
     let window = app
         .world_mut()

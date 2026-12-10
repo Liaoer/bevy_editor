@@ -1,6 +1,6 @@
 use super::{call, editor_in_a_fresh_project, util};
 use bevy::{prelude::*, time::TimeUpdateStrategy, world_serialization::WorldAssetRoot};
-use bevy_animation_bsn::{
+use jackdaw_animation_runtime::{
     AnimationGraphAsset, AnimationGraphBound, AnimationGraphDef, AnimationGraphRef,
     AnimationGraphSource, AnimationMotion, AnimationParams, AnimationRuntimePlugin,
 };
@@ -239,8 +239,9 @@ fn check_playback(path: &'static str) {
     let mut arm_difference = 0.0_f32;
     let mut knee_travel = 0.0_f32;
     let mut last = None;
-    let mut footsteps =
-        bevy::ecs::message::MessageCursor::<bevy_animation_bsn::graph::GaitFootstep>::default();
+    let mut footsteps = bevy::ecs::message::MessageCursor::<
+        jackdaw_animation_runtime::graph::GaitFootstep,
+    >::default();
     let mut footfalls = 0;
     let mut speeds_seen = [false; 3];
     let mut last_speed = 0.0;
@@ -1235,7 +1236,7 @@ fn scene_reload_at_interior_point_preserves_every_clip_clock_and_joint() {
         if matches!(frame, 18 | 20 | 25) {
             let source = editor
                 .world()
-                .get::<bevy_animation_bsn::AnimationSources>(preview)
+                .get::<jackdaw_animation_runtime::AnimationSources>(preview)
                 .unwrap()
                 .0[0]
                 .clone();
@@ -1355,7 +1356,7 @@ fn repairing_only_a_failed_mask_preserves_the_running_base_and_overlay() {
         if f == 15 {
             let id = app
                 .world()
-                .get::<bevy_animation_bsn::AnimationSources>(live)
+                .get::<jackdaw_animation_runtime::AnimationSources>(live)
                 .unwrap()
                 .0[0]
                 .id();
@@ -1435,7 +1436,7 @@ fn repairing_only_a_failed_mask_preserves_the_running_base_and_overlay() {
 
 #[test]
 fn composed_pose_graph_roundtrips_and_evaluates_shared_nodes_in_game_and_preview() {
-    use bevy_animation_bsn::graph::{
+    use jackdaw_animation_runtime::graph::{
         AnimationMotion,
         pose::{PoseNodeKind, PosePlan},
     };
@@ -1452,7 +1453,7 @@ fn composed_pose_graph_roundtrips_and_evaluates_shared_nodes_in_game_and_preview
         "animation.graph.open",
         &[("path", PATH.into())],
     );
-    use bevy_animation_bsn::graph::pose_extension::*;
+    use jackdaw_animation_runtime::graph::pose_extension::*;
     #[derive(Debug)]
     struct Pass;
     impl PoseKernel for Pass {
@@ -1598,7 +1599,7 @@ fn composed_pose_graph_roundtrips_and_evaluates_shared_nodes_in_game_and_preview
 
 #[test]
 fn pose_canvas_delegate_keeps_invalid_wires_in_the_draft_and_undoes_one_edit() {
-    use bevy_animation_bsn::graph::pose::PoseNodeKind;
+    use jackdaw_animation_runtime::graph::pose::PoseNodeKind;
     use jackdaw_node_graph::{CanvasEdit, Connection, GraphEditDelegate, GraphNode, NodeGraph};
     let (mut app, project) = editor_in_a_fresh_project();
     fixture(project.path());
@@ -1814,9 +1815,9 @@ fn author_five_point_typing_with_document_owned_canvas_operations() {
     .unwrap();
     let mut reference = legacy.clone();
     if let AnimationMotion::Blend2d { points, .. } = &mut reference.states[0].motion {
-        points.push(bevy_animation_bsn::graph::BlendPoint2d {
+        points.push(jackdaw_animation_runtime::graph::BlendPoint2d {
             position: Vec2::splat(0.5),
-            clip: bevy_animation_bsn::AnimationClipRef {
+            clip: jackdaw_animation_runtime::AnimationClipRef {
                 source: "jan/jan.gltf".into(),
                 clip: "typing".into(),
             },

@@ -2,10 +2,6 @@
 # `.cargo/config_fast_builds.toml` (Mold/LLD speed-ups) and
 # `.cargo/config_ci.toml` (the CI flags).
 #
-# Fetch the private animation runtime with the user's Git SSH configuration.
-[net]
-git-fetch-with-cli = true
-
 # Windows builds link through `rust-lld`, which is faster than
 # link.exe on a graph this size and is the linker CI measures against.
 # It does not change what fits: the 65,535 export ceiling is the PE

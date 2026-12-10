@@ -4,7 +4,7 @@ use crate::{
     graph_doc::{GraphStateNode, commit_graph_edit, parse_clip_ref},
 };
 use bevy::{picking::events::PointerClick, prelude::*};
-use bevy_animation_bsn::graph::{pose::*, *};
+use jackdaw_animation_runtime::graph::{pose::*, *};
 use jackdaw_api::prelude::*;
 use jackdaw_editor_core::status_bar::notify_error;
 use jackdaw_feathers::{
@@ -70,6 +70,8 @@ pub(super) struct Workspace {
     path: String,
     graph: String,
     state: String,
+    preview: Option<Preview>,
+    last_target: Option<Entity>,
     checked: Option<AnimationGraphDef>,
     diagnostic: String,
     drawn: Option<PoseGraph>,
@@ -211,116 +213,90 @@ fn navigate(w: &mut World, graph: String) {
     ws.selection = None;
     ws.properties = None;
 }
-#[derive(Resource, Default)]
-struct GraphPreview(Option<Preview>);
-
 struct Preview {
     rig: Entity,
-    path: String,
     original: Handle<AnimationGraphAsset>,
     draft: Handle<AnimationGraphAsset>,
 }
-
-fn return_preview(world: &mut World) {
-    let Some(preview) = world.resource_mut::<GraphPreview>().0.take() else {
-        return;
-    };
-    if world
-        .get::<AnimationGraphSource>(preview.rig)
-        .is_none_or(|source| source.0 != preview.draft)
+fn return_preview(w: &mut World) {
+    if let Some(p) = w.resource_mut::<Workspace>().preview.take()
+        && w.get::<AnimationGraphSource>(p.rig)
+            .is_some_and(|s| s.0 == p.draft)
     {
-        return;
-    }
-    let unchanged = world
-        .get::<AnimationGraphRef>(preview.rig)
-        .is_some_and(|reference| reference.path == preview.path);
-    let mut rig = world.entity_mut(preview.rig);
-    rig.remove::<(AnimationGraphBound, bevy_animation_bsn::AnimationSources)>();
-    if unchanged {
-        rig.insert(AnimationGraphSource(preview.original));
-    } else {
-        rig.remove::<AnimationGraphSource>();
+        w.entity_mut(p.rig)
+            .remove::<(
+                AnimationGraphBound,
+                jackdaw_animation_runtime::AnimationSources,
+            )>()
+            .insert(AnimationGraphSource(p.original));
     }
 }
-
-fn sync_preview(world: &mut World, rig: Option<Entity>) {
-    let held = world.resource::<GraphPreview>().0.as_ref();
-    if let Some(preview) = held
-        && (Some(preview.rig) != rig
-            || world.resource::<AnimationGraphDoc>().path.as_ref() != Some(&preview.path)
-            || world
-                .get::<AnimationGraphSource>(preview.rig)
-                .is_none_or(|source| source.0 != preview.draft))
+fn sync_preview(w: &mut World, rig: Option<Entity>, valid: bool) {
+    if w.resource::<Workspace>()
+        .preview
+        .as_ref()
+        .is_some_and(|p| Some(p.rig) != rig)
     {
-        return_preview(world);
+        return_preview(w);
     }
     let Some(rig) = rig else { return };
-    let doc = world.resource::<AnimationGraphDoc>();
-    let held = world.resource::<GraphPreview>().0.as_ref();
-    let assets = world.resource::<Assets<AnimationGraphAsset>>();
-    let Some(original) = held.map(|preview| &preview.original).or_else(|| {
-        world
-            .get::<AnimationGraphSource>(rig)
-            .map(|source| &source.0)
-    }) else {
-        return;
-    };
-    if held.is_none() && !doc.dirty {
+    if !valid {
         return;
     }
-    if doc.dirty
-        && held.is_some_and(|preview| {
-            assets
-                .get(&preview.draft)
-                .is_some_and(|asset| asset.def.same_playback_as(&doc.def))
-        })
-    {
-        return;
-    }
-    // An undo or a completed save can return ownership to the published asset.
-    if assets
-        .get(original)
-        .is_some_and(|asset| asset.def.same_playback_as(&doc.def))
-    {
-        return_preview(world);
-        return;
-    }
+    let doc = w.resource::<AnimationGraphDoc>();
     if !doc.dirty {
-        return;
-    }
-    if doc.def.validate_pose_graphs().is_err()
-        || doc.def.validate_pose_providers(world.resource()).is_err()
-    {
-        return;
-    }
-    let def = doc.def.clone();
-    if let Some(preview) = held {
-        let draft = preview.draft.clone();
-        if let Some(mut asset) = world
-            .resource_mut::<Assets<AnimationGraphAsset>>()
-            .get_mut(&draft)
+        if let Some(p) = w.resource::<Workspace>().preview.as_ref()
+            && w.resource::<Assets<AnimationGraphAsset>>()
+                .get(&p.original)
+                .is_some_and(|a| a.def.same_playback_as(&doc.def))
+            && w.get::<AnimationGraphSource>(rig)
+                .is_some_and(|s| s.0 == p.draft)
         {
-            asset.def = def;
+            let original = p.original.clone();
+            w.entity_mut(rig).insert(AnimationGraphSource(original));
+            w.resource_mut::<Workspace>().preview = None;
         }
         return;
     }
-    let Some(path) = doc.path.clone() else { return };
-    let original = original.clone();
-    let draft = world
-        .resource_mut::<Assets<AnimationGraphAsset>>()
-        .add(AnimationGraphAsset { def });
-    world
-        .entity_mut(rig)
-        .remove::<(AnimationGraphBound, bevy_animation_bsn::AnimationSources)>()
-        .insert(AnimationGraphSource(draft.clone()));
-    world.resource_mut::<GraphPreview>().0 = Some(Preview {
-        rig,
-        path,
-        original,
-        draft,
-    });
+    let def = doc.def.clone();
+    if let Some(draft) = w
+        .resource::<Workspace>()
+        .preview
+        .as_ref()
+        .map(|p| p.draft.clone())
+    {
+        let mut assets = w.resource_mut::<Assets<AnimationGraphAsset>>();
+        if assets
+            .get(&draft)
+            .is_some_and(|a| !a.def.same_playback_as(&def))
+        {
+            assets.get_mut(&draft).unwrap().def = def;
+        }
+    } else if let Some(original) = w.get::<AnimationGraphSource>(rig).map(|s| s.0.clone()) {
+        if w.resource::<Assets<AnimationGraphAsset>>()
+            .get(&original)
+            .is_some_and(|a| a.def.same_playback_as(&def))
+        {
+            return;
+        }
+        let draft = w
+            .resource_mut::<Assets<AnimationGraphAsset>>()
+            .add(AnimationGraphAsset { def });
+        w.entity_mut(rig)
+            .remove::<(
+                AnimationGraphBound,
+                jackdaw_animation_runtime::AnimationSources,
+            )>()
+            .insert(AnimationGraphSource(draft.clone()));
+        w.resource_mut::<Workspace>().preview = Some(Preview {
+            rig,
+            original,
+            draft,
+        });
+    }
 }
 fn close(w: &mut World) {
+    return_preview(w);
     let root = w.resource_mut::<Workspace>().root.take();
     if let Some(e) = root
         && let Ok(e) = w.get_entity_mut(e)
@@ -499,7 +475,7 @@ fn add_node(w: &mut World, kind: &str, pos: Vec2) {
         "pose.output" => PoseNodeKind::Output,
         _ => {
             let Some(provider) = w
-                .resource::<bevy_animation_bsn::graph::pose_extension::PoseNodeRegistry>()
+                .resource::<jackdaw_animation_runtime::graph::pose_extension::PoseNodeRegistry>()
                 .get(kind)
             else {
                 notify_error(w, "Choose a registered pose node.");
@@ -644,7 +620,7 @@ fn redraw(w: &mut World, g: &PoseGraph) {
         palette.register(descriptor(&kind));
     }
     for r in w
-        .resource::<bevy_animation_bsn::graph::pose_extension::PoseNodeRegistry>()
+        .resource::<jackdaw_animation_runtime::graph::pose_extension::PoseNodeRegistry>()
         .iter()
     {
         let mut d = descriptor(&PoseNodeKind::Extension(r.prototype.clone()));
@@ -876,19 +852,15 @@ fn action(w: &mut World, parent: Entity, label: &str, act: &str, arg: Option<(&s
     ));
 }
 pub(super) fn sync(w: &mut World) {
-    let Some(host) = w.query_filtered::<Entity, With<Inspector>>().iter(w).next() else {
-        return_preview(w);
-        if !w.resource::<Workspace>().graph.is_empty() {
-            close(w);
-        }
-        return;
-    };
-    let rig = crate::graph_window::graph_preview_target(w);
-    sync_preview(w, rig);
     let ws = w.resource::<Workspace>();
     if ws.graph.is_empty() {
         return;
     }
+    let Some(host) = w.query_filtered::<Entity, With<Inspector>>().iter(w).next() else {
+        close(w);
+        return;
+    };
+    let ws = w.resource::<Workspace>();
     let d = w.resource::<AnimationGraphDoc>();
     let Some(g) = d
         .def
@@ -915,6 +887,12 @@ pub(super) fn sync(w: &mut World) {
         ws.checked = Some(def);
         ws.diagnostic = diagnostic;
         ws.properties = None;
+    }
+    let rig = crate::graph_window::graph_preview_target(w);
+    if changed || w.resource::<Workspace>().last_target != rig {
+        let valid = w.resource::<Workspace>().diagnostic.is_empty();
+        sync_preview(w, rig, valid);
+        w.resource_mut::<Workspace>().last_target = rig;
     }
     let chosen = selected(w);
     let key = (chosen, host);
@@ -1039,16 +1017,11 @@ pub(super) fn sync(w: &mut World) {
 pub(super) fn plugin(app: &mut App) {
     app.init_resource::<Workspace>()
         .init_resource::<Clipboard>()
-        .init_resource::<GraphPreview>()
-        .add_systems(
-            OnExit(jackdaw_editor_core::AppState::Editor),
-            (return_preview, close).chain(),
-        )
         .add_observer(change)
         .add_observer(double_click)
         .add_systems(Update, fit_canvas)
         .add_systems(
             Update,
-            show_applied.after(bevy_animation_bsn::AnimationSetSystems),
+            show_applied.after(jackdaw_animation_runtime::AnimationSetSystems),
         );
 }

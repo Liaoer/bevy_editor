@@ -122,13 +122,13 @@ pub fn mark_timeline_dirty_on_data_change(
     changed_vec3: Query<(), Changed<Vec3Keyframe>>,
     changed_quat: Query<(), Changed<QuatKeyframe>>,
     changed_f32: Query<(), Changed<F32Keyframe>>,
-    changed_events: Query<(), Changed<bevy_animation_bsn::ClipEvent>>,
+    changed_events: Query<(), Changed<jackdaw_animation_runtime::ClipEvent>>,
     mut removed_clips: RemovedComponents<Clip>,
     mut removed_tracks: RemovedComponents<AnimationTrack>,
     mut removed_vec3: RemovedComponents<Vec3Keyframe>,
     mut removed_quat: RemovedComponents<QuatKeyframe>,
     mut removed_f32: RemovedComponents<F32Keyframe>,
-    mut removed_events: RemovedComponents<bevy_animation_bsn::ClipEvent>,
+    mut removed_events: RemovedComponents<jackdaw_animation_runtime::ClipEvent>,
 ) {
     let any_changed = !changed_clips.is_empty()
         || !changed_tracks.is_empty()

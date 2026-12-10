@@ -58,7 +58,7 @@ pub fn set_text_input_value(editable: &mut EditableText, text: String) {
 }
 
 fn editable_text_string(editable: &EditableText) -> String {
-    editable.value().to_string()
+    editable.value().into_owned()
 }
 
 #[derive(Event)]
@@ -1229,7 +1229,7 @@ struct MultilineHeightMeasure {
 }
 
 impl Measure for MultilineHeightMeasure {
-    fn measure(&mut self, measure_args: MeasureArgs<'_>) -> Vec2 {
+    fn measure(&self, measure_args: MeasureArgs<'_>) -> Vec2 {
         let width = measure_args.resolve_width();
         let x = width
             .effective

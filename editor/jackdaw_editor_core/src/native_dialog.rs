@@ -23,7 +23,6 @@ pub enum DialogPurpose {
     Model,
     Bundle,
     Layout,
-    AnimationGraph,
 }
 
 impl DialogPurpose {
@@ -36,14 +35,13 @@ impl DialogPurpose {
             Self::Model => "model",
             Self::Bundle => "bundle",
             Self::Layout => "layout",
-            Self::AnimationGraph => "animation_graph",
         }
     }
 
     /// Whether this purpose picks files from outside the project, where the
     /// folder the editor is browsing is no help and the last one used is.
     fn looks_outside_the_project(self) -> bool {
-        matches!(self, Self::Bundle | Self::AnimationGraph)
+        matches!(self, Self::Bundle)
     }
 }
 

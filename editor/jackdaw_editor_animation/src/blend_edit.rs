@@ -1,7 +1,7 @@
 //! Graph authoring commands for a state's one-dimensional blend.
 use bevy::prelude::*;
-use bevy_animation_bsn::graph::GaitContacts;
-use bevy_animation_bsn::{
+use jackdaw_animation_runtime::graph::GaitContacts;
+use jackdaw_animation_runtime::{
     AnimationBlendPoint, AnimationClipRef, AnimationMotion, AnimationParameterDef,
     AnimationParameterKind,
 };
@@ -63,7 +63,7 @@ pub(crate) fn set_blend_parameter(
                 ..
             } = &state.motion
             {
-                state.blend_overlay = Some(bevy_animation_bsn::graph::BlendOverlay {
+                state.blend_overlay = Some(jackdaw_animation_runtime::graph::BlendOverlay {
                     clip: overlay.clone(),
                     subtree: subtree.clone(),
                     weight_parameter: weight_parameter.clone(),

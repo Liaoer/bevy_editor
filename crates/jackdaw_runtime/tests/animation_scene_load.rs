@@ -15,7 +15,7 @@ use bevy::{
     platform::collections::HashMap,
     prelude::*,
 };
-use bevy_animation_bsn::{AnimationSet, AnimationSetBound};
+use jackdaw_animation_runtime::{AnimationSet, AnimationSetBound};
 use jackdaw_runtime::{JackdawPlugin, JackdawScene, JackdawSceneRoot};
 
 /// Holds the stand-in source, which is dropped from the asset store the moment
@@ -28,10 +28,10 @@ struct SourceHandle(
 const SCENE: &str = r#"
 bevy_ecs::hierarchy::Children [
     #Rig
-    bevy_animation_bsn::AnimationSet {
+    jackdaw_animation_runtime::AnimationSet {
         sources: ["rig.glb"],
         states: [
-            bevy_animation_bsn::AnimationStateDef {
+            jackdaw_animation_runtime::AnimationStateDef {
                 name: "idle",
                 source: 0,
                 clip: "Idle",

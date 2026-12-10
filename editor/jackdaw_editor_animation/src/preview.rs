@@ -13,7 +13,7 @@ use bevy::gltf::Gltf;
 use bevy::prelude::*;
 use bevy::world_serialization::{WorldAsset, WorldAssetRoot};
 use jackdaw_animation::graph_owner::{LoanedPlayer, PlayerLoan, lend_player, return_player};
-use bevy_animation_bsn::{AnimationSet, AnimationSetBound, AnimationState, ClipPlayhead};
+use jackdaw_animation_runtime::{AnimationSet, AnimationSetBound, AnimationState, ClipPlayhead};
 use jackdaw_api::prelude::*;
 
 use crate::panel::AnimationPanelState;
@@ -298,7 +298,7 @@ fn start_requested_preview(world: &mut World) {
         .get(&clip_handle)
         .map_or(0.0, AnimationClip::duration);
     let repeat = jackdaw_editor_core::animation_mode::library::looped_hint(&request.clip);
-    let tagged = bevy_animation_bsn::tag_animation_targets(world, player);
+    let tagged = jackdaw_animation_runtime::tag_animation_targets(world, player);
     let (graph, node) = AnimationGraph::from_clip(clip_handle);
     let graph = world.resource_mut::<Assets<AnimationGraph>>().add(graph);
     lend_player(
