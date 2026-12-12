@@ -66,7 +66,7 @@ pub fn jan_scene(app: &mut App) -> Handle<bevy::world_serialization::WorldAsset>
 }
 
 pub fn wait_for_jan_rigs(app: &mut App, rigs: &[Entity], limit: std::time::Duration) {
-    use bevy::animation::{AnimatedBy, graph::AnimationGraphHandle};
+    use bevy::animation::{AnimatedBy, graph::BlendGraphHandle};
     use bevy::world_serialization::{WorldInstance, WorldInstanceSpawner};
     use jackdaw_animation_runtime::AnimationGraphBound;
 
@@ -90,7 +90,7 @@ pub fn wait_for_jan_rigs(app: &mut App, rigs: &[Entity], limit: std::time::Durat
                     .any(|e| e == bound.player)
                     && world.get::<AnimationPlayer>(bound.player).is_some()
                     && world
-                        .get::<AnimationGraphHandle>(bound.player)
+                        .get::<BlendGraphHandle>(bound.player)
                         .is_some_and(|h| h.0 == bound.graph)
                     && joints
                         .iter(world)

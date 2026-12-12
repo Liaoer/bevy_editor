@@ -32,11 +32,13 @@ pub mod runtime_wiring;
 pub mod sdk_paths;
 pub mod legacy_schema;
 pub mod shim;
+pub mod windows_crate;
 
 mod binary;
 mod build;
 #[cfg(test)]
 mod registry_recipe;
+mod sdk_stage;
 
 pub use binary::{
     BuildLoad, ProjectBinaryBuild, background_jobs, build_project_binary,

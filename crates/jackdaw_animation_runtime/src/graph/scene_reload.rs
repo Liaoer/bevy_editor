@@ -2,7 +2,7 @@
 //! Update (graph parameters) and PostUpdate (native animation and skinning).
 use super::*;
 use bevy::{
-    animation::{AnimatedBy, AnimationTargetId, animated_field, graph::AnimationNodeType},
+    animation::{AnimatedBy, AnimationTargetId, animated_field, graph::BlendNodeType},
     app::SceneSpawnerSystems,
     world_serialization::{WorldAsset, WorldAssetRoot},
 };
@@ -32,7 +32,7 @@ struct Handoff {
     model: Entity,
     root_path: Vec<Name>,
     old_root: Entity,
-    graph: Handle<AnimationGraph>,
+    graph: Handle<BlendGraph>,
     player: AnimationPlayer,
     transitions: AnimationTransitions,
     joints: HashMap<AnimationTargetId, Joint>,
@@ -70,7 +70,7 @@ fn snapshot(
 ) -> Option<Handoff> {
     let bound = world.get::<AnimationGraphBound>(rig)?;
     let old = bound.player;
-    if world.get::<AnimationGraphHandle>(old)?.0 != bound.graph {
+    if world.get::<BlendGraphHandle>(old)?.0 != bound.graph {
         return None;
     }
     let mut at = old;
@@ -229,7 +229,7 @@ fn transfer(world: &mut World, rig: Entity, saved: Handoff) -> Option<()> {
     world.entity_mut(root).insert((
         saved.player,
         saved.transitions,
-        AnimationGraphHandle(saved.graph),
+        BlendGraphHandle(saved.graph),
     ));
     if renamed {
         // The new, renamed targets take their current pose from the full base
@@ -311,16 +311,16 @@ fn renamed_dormant_subtree(
 
 fn animated_channels(
     world: &World,
-    graph: &Handle<AnimationGraph>,
+    graph: &Handle<BlendGraph>,
 ) -> Option<HashMap<AnimationTargetId, [bool; 3]>> {
-    let graph = world.get_resource::<Assets<AnimationGraph>>()?.get(graph)?;
+    let graph = world.get_resource::<Assets<BlendGraph>>()?.get(graph)?;
     let clips = world.get_resource::<Assets<AnimationClip>>()?;
     let mut out = HashMap::new();
     let translation = animated_field!(Transform::translation);
     let rotation = animated_field!(Transform::rotation);
     let scale = animated_field!(Transform::scale);
     for node in graph.graph.node_weights() {
-        let AnimationNodeType::Clip(handle) = &node.node_type else {
+        let BlendNodeType::Clip(handle) = &node.node_type else {
             continue;
         };
         for (target, curves) in clips.get(handle)?.curves() {

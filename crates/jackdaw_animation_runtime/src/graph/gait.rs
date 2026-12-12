@@ -1,5 +1,5 @@
 //! A stride has two intervals: left contact to right, then right to left.
-use super::{AnimationNodeIndex, AnimationPlayer, BoundState};
+use super::{BlendNodeIndex, AnimationPlayer, BoundState};
 use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -79,7 +79,7 @@ pub(super) fn synchronize(
     parameter: f32,
     player: &mut AnimationPlayer,
     dt: f32,
-    emit: &mut impl FnMut(AnimationNodeIndex, GaitFoot, u32),
+    emit: &mut impl FnMut(BlendNodeIndex, GaitFoot, u32),
 ) {
     let mut duration = 0.0;
     let mut stride = 0.0;

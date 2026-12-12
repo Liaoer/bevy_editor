@@ -5,19 +5,19 @@
 //! with the feature they configure rather than the object they act on.
 
 use bevy::feathers::controls::{FeathersCheckbox, FeathersSlider};
+use bevy::input_focus::InputFocus;
 use bevy::picking::hover::Hovered;
 use bevy::prelude::*;
 use bevy::ui::{Checked, InteractionDisabled};
-use bevy::ui_widgets::{SliderPrecision, SliderValue, ValueChange};
+use bevy::ui_widgets::{NumericValue, SliderPrecision, SliderValue, ValueChange};
 use jackdaw_api::prelude::*;
 use jackdaw_feathers::{
     button::{self, ButtonOperatorCall, ButtonProps, ButtonVariant},
     combobox::{self, ComboBoxChangeEvent},
     field_row::{FieldRow, FieldRowProps, spawn_field_row},
     icons::{EditorFontItalic, Icon, IconFont},
-    number_input::ScrubNumberInputValue,
+    number_input::{NumberEdit, NumberEdits, is_focused_for_editing},
     panel_card::PanelCardCollapseState,
-    tab_strip::{self, TabStripItem, TabStripOrientation},
     text_edit::{TextEditCommitEvent, TextEditProps, text_edit},
     tokens,
     tooltip::Tooltip,
@@ -55,6 +55,9 @@ use jackdaw_editor_core::material_ui::{
     ActionHeaderProps, HeaderAction, MaterialSection, fill_surface_rows, fill_texture_rows,
     spawn_action_header, spawn_preview, spawn_section,
 };
+use jackdaw_editor_core::operator_tabs::{
+    OperatorTab, select_shown_operator_tab, spawn_operator_tabs,
+};
 use jackdaw_editor_core::selection::Selection;
 use jackdaw_terrain::texture_set::{
     DEFAULT_PERCEPTUAL_ROUGHNESS, DEFAULT_REFLECTANCE, MAX_SLOT_ROUGHNESS,
@@ -66,6 +69,8 @@ pub(super) fn plugin(app: &mut App) {
         .add_systems(
             Update,
             (
+                select_shown_operator_tab::<TerrainPanelTab>
+                    .run_if(resource_changed::<TerrainPanelTab>),
                 update_terrain_panel_content,
                 sync_shape_fields,
                 sync_gen_fields,
@@ -77,6 +82,7 @@ pub(super) fn plugin(app: &mut App) {
                 .chain()
                 .run_if(in_state(jackdaw_editor_core::AppState::Editor)),
         )
+        .add_observer(fill_terrain_panel_tab_strip)
         .add_observer(on_shape_scrub_change)
         .add_observer(on_import_scrub_change)
         .add_observer(on_import_mask_commit)
@@ -101,9 +107,8 @@ pub(crate) fn add_to_extension(ctx: &mut ExtensionContext) {
 
 /// Switches the Terrain panel's active section.
 ///
-/// The tab strip (`jackdaw_feathers::tab_strip::spawn_tab_strip`) dispatches
-/// this operator on click, so a scripted run (`JACKDAW_RUN_OP`) and a click
-/// take the same path.
+/// Choosing a tab in the panel's tab list dispatches this operator, so a
+/// scripted run (`JACKDAW_RUN_OP`) and a click take the same path.
 #[operator(
     id = "terrain.panel.tab",
     label = "Terrain Panel Tab",
@@ -176,9 +181,7 @@ pub fn terrain_panel_content() -> impl Bundle {
             (
                 TerrainPanelTabStrip,
                 Node {
-                    flex_direction: FlexDirection::Row,
-                    column_gap: px(tokens::SPACING_XS),
-                    padding: UiRect::all(px(tokens::SPACING_SM)),
+                    flex_direction: FlexDirection::Column,
                     flex_shrink: 0.0,
                     ..default()
                 },
@@ -380,13 +383,50 @@ fn textures_signature(data_path: &str, refs: &TexturesTabRefs) -> TexturesSignat
     }
 }
 
+/// Fill a new tab strip with the panel's tab list.
+fn fill_terrain_panel_tab_strip(add: On<Add<TerrainPanelTabStrip>>, mut commands: Commands) {
+    let strip = add.entity;
+    commands.queue(move |world: &mut World| {
+        let shown = *world.resource::<TerrainPanelTab>();
+        spawn_operator_tabs(
+            world,
+            strip,
+            TerrainPanelTabOp::ID,
+            "tab",
+            &[
+                OperatorTab {
+                    label: "Textures",
+                    choice: TerrainPanelTab::Textures,
+                    param: "textures",
+                },
+                OperatorTab {
+                    label: "Scatter",
+                    choice: TerrainPanelTab::Scatter,
+                    param: "scatter",
+                },
+                OperatorTab {
+                    label: "Detail",
+                    choice: TerrainPanelTab::Detail,
+                    param: "detail",
+                },
+                OperatorTab {
+                    label: "Generation",
+                    choice: TerrainPanelTab::Generation,
+                    param: "generation",
+                },
+            ],
+            shown,
+        );
+    });
+}
+
 fn update_terrain_panel_content(
     mut commands: Commands,
     selection: Res<Selection>,
     terrains: Query<(), With<jackdaw_scene_types::Terrain>>,
     terrain_data: Query<&jackdaw_scene_types::Terrain>,
-    strip_query: Query<(Entity, Option<&Children>), With<TerrainPanelTabStrip>>,
     body_query: Query<(Entity, Option<&Children>), With<TerrainPanelBody>>,
+    new_bodies: Query<(), Added<TerrainPanelBody>>,
     mut local_state: Local<PanelState>,
     tab: Res<TerrainPanelTab>,
     gen_state: Res<TerrainGenerateState>,
@@ -432,35 +472,10 @@ fn update_terrain_panel_content(
             )
         }),
     };
-    if *local_state == state || body_query.is_empty() {
+    if (*local_state == state && new_bodies.is_empty()) || body_query.is_empty() {
         return;
     }
     *local_state = state;
-
-    for (strip, children) in &strip_query {
-        if let Some(children) = children {
-            for child in children.iter() {
-                commands.entity(child).despawn();
-            }
-        }
-        tab_strip::spawn_tab_strip(
-            &mut commands,
-            strip,
-            TerrainPanelTabOp::ID,
-            "tab",
-            TabStripOrientation::Horizontal,
-            [
-                TabStripItem::new("Textures", *tab == TerrainPanelTab::Textures, "textures"),
-                TabStripItem::new("Scatter", *tab == TerrainPanelTab::Scatter, "scatter"),
-                TabStripItem::new("Detail", *tab == TerrainPanelTab::Detail, "detail"),
-                TabStripItem::new(
-                    "Generation",
-                    *tab == TerrainPanelTab::Generation,
-                    "generation",
-                ),
-            ],
-        );
-    }
 
     for (body, children) in &body_query {
         if let Some(children) = children {
@@ -1319,21 +1334,27 @@ fn spawn_varieties(
         );
         let tint = variety.tint;
         commands
-            .spawn((
-                jackdaw_feathers::color_picker::color_picker(
-                    jackdaw_feathers::color_picker::ColorPickerProps::new()
-                        .with_color([tint[0], tint[1], tint[2], 1.0]),
-                ),
+            .spawn_scene(jackdaw_feathers::color_picker::color_picker(Color::srgb(
+                tint[0], tint[1], tint[2],
+            )))
+            .insert((
                 Tooltip::title("Tint")
                     .with_description("Multiplied into the layer's foot and tip colours"),
                 Hovered::default(),
                 ChildOf(dials),
             ))
             .observe(
-                move |event: On<jackdaw_feathers::color_picker::ColorPickerChangeEvent>,
+                move |event: On<jackdaw_feathers::color_picker::ColorPickerEdit>,
                       mut commands: Commands| {
-                    let [r, g, b, _] = event.color;
-                    set_variety_field(&mut commands, index, "tint", format!("{r},{g},{b}"));
+                    let Srgba {
+                        red, green, blue, ..
+                    } = event.color.to_srgba();
+                    set_variety_field(
+                        &mut commands,
+                        index,
+                        "tint",
+                        format!("{red},{green},{blue}"),
+                    );
                 },
             );
     }
@@ -1374,15 +1395,19 @@ fn set_variety_field(commands: &mut Commands, variety: usize, field: &str, value
 fn on_variety_chip_change(
     event: On<ValueChange<f32>>,
     chips: Query<&VarietyChip>,
+    edits: NumberEdits,
     mut commands: Commands,
 ) {
     let source = event.event_target();
     let Ok(&chip) = chips.get(source) else {
         return;
     };
+    if edits.read(source, f64::from(event.value), event.is_final) == NumberEdit::Ignore {
+        return;
+    }
     commands
         .entity(source)
-        .insert(ScrubNumberInputValue::F32(event.value));
+        .insert(NumericValue::F32(event.value));
     set_variety_field(
         &mut commands,
         chip.variety,
@@ -1464,23 +1489,24 @@ fn spawn_detail_color(
         .id();
     spawn_hint(commands, row, label);
     commands
-        .spawn((
-            jackdaw_feathers::color_picker::color_picker(
-                jackdaw_feathers::color_picker::ColorPickerProps::new()
-                    .with_color([color[0], color[1], color[2], 1.0]),
-            ),
+        .spawn_scene(jackdaw_feathers::color_picker::color_picker(Color::srgb(
+            color[0], color[1], color[2],
+        )))
+        .insert((
             Tooltip::title(label.to_string()).with_description(tooltip.to_string()),
             Hovered::default(),
             ChildOf(row),
         ))
         .observe(
-            move |event: On<jackdaw_feathers::color_picker::ColorPickerChangeEvent>,
+            move |event: On<jackdaw_feathers::color_picker::ColorPickerEdit>,
                   mut commands: Commands| {
-                let [r, g, b, _] = event.color;
+                let Srgba {
+                    red, green, blue, ..
+                } = event.color.to_srgba();
                 commands
                     .operator(TerrainDetailSetOp::ID)
                     .param("field", field)
-                    .param("value", format!("{r},{g},{b}"))
+                    .param("value", format!("{red},{green},{blue}"))
                     .settings(CallOperatorSettings {
                         creates_history_entry: false,
                         execution_context: ExecutionContext::Invoke,
@@ -2781,9 +2807,7 @@ fn on_import_scrub_change(
     } else {
         0.0
     };
-    commands
-        .entity(source)
-        .insert(ScrubNumberInputValue::F32(value));
+    commands.entity(source).insert(NumericValue::F32(value));
     match field {
         ImportField::Min => import_state.min = value,
         ImportField::Max => import_state.max = value,
@@ -2833,7 +2857,7 @@ fn on_gen_value_change(
 /// (`on_gen_value_change` marks the resource changed on each one), so the fill
 /// and digits track the gesture rather than snapping into place on release.
 ///
-/// No focus guard: unlike `ScrubNumberInput`, `FeathersSlider` has no
+/// No focus guard: unlike `FeathersNumberInput`, `FeathersSlider` has no
 /// editable-text descendant a resync could clobber mid-type.
 fn sync_gen_fields(
     gen_state: Res<TerrainGenerateState>,
@@ -2872,8 +2896,8 @@ fn sync_gen_fields(
 
 /// Write path for the Shape section's extent chips.
 ///
-/// Two cadences on one gesture. The widget does not self-update (see
-/// `ScrubNumberInput`), so the chip is re-inserted on every tick or the digits
+/// Two cadences on one gesture. The widget does not self-update, so the chip
+/// is re-inserted on every tick or the digits
 /// freeze at their pre-drag value while the pointer moves. The document write
 /// is gated on `is_final`: a commit syncs the scene document, flags a full
 /// rebuild and leaves a history entry, none of which belongs on a drag frame.
@@ -2881,18 +2905,21 @@ fn on_shape_scrub_change(
     event: On<ValueChange<f32>>,
     shape_bindings: Query<&ShapeField>,
     selection: Res<Selection>,
+    edits: NumberEdits,
     mut commands: Commands,
 ) {
     let source = event.event_target();
     let Ok(&field) = shape_bindings.get(source) else {
         return;
     };
+    let edit = edits.read(source, f64::from(event.value), event.is_final);
+    if edit == NumberEdit::Ignore {
+        return;
+    }
     let value = clamp_cell_size(event.value);
     // Every tick, final or not: this is what the user reads while dragging.
-    commands
-        .entity(source)
-        .insert(ScrubNumberInputValue::F32(value));
-    if !event.is_final {
+    commands.entity(source).insert(NumericValue::F32(value));
+    if edit != NumberEdit::Commit {
         return;
     }
     let Some(entity) = selection.primary() else {
@@ -2917,13 +2944,22 @@ fn sync_shape_fields(
     let Some(terrain) = selection.primary().and_then(|e| terrains.get(e).ok()) else {
         return;
     };
-    for (entity, field) in &shape_fields {
-        let ShapeField::CellSize = field;
-        let value = terrain.cell_size;
-        commands
-            .entity(entity)
-            .insert(ScrubNumberInputValue::F32(value));
-    }
+    let value = terrain.cell_size;
+    let fields: Vec<Entity> = shape_fields
+        .iter()
+        .map(|(entity, field)| {
+            let ShapeField::CellSize = field;
+            entity
+        })
+        .collect();
+    commands.queue(move |world: &mut World| {
+        let focus = world.get_resource::<InputFocus>().and_then(InputFocus::get);
+        for entity in fields {
+            if !is_focused_for_editing(world, entity, focus) {
+                world.entity_mut(entity).insert(NumericValue::F32(value));
+            }
+        }
+    });
 }
 
 #[cfg(test)]
@@ -3432,7 +3468,7 @@ mod tests {
             entities: vec![terrain],
         });
         let chip = world
-            .spawn((ShapeField::CellSize, ScrubNumberInputValue::F32(1.0)))
+            .spawn((ShapeField::CellSize, NumericValue::F32(1.0)))
             .id();
         app.add_observer(on_shape_scrub_change);
         (app, chip, terrain)
@@ -3471,9 +3507,9 @@ mod tests {
         });
         app.update();
 
-        let synced = app.world().get::<ScrubNumberInputValue>(chip).unwrap();
+        let synced = app.world().get::<NumericValue>(chip).unwrap();
         assert!(
-            matches!(synced, ScrubNumberInputValue::F32(v) if (v - 3.0).abs() < 1e-3),
+            matches!(synced, NumericValue::F32(v) if (v - 3.0).abs() < 1e-3),
             "the chip must show the value being dragged, got {synced:?}"
         );
         assert_eq!(
@@ -3529,7 +3565,7 @@ mod tests {
         app.add_observer(on_shape_scrub_change);
         let entity = app
             .world_mut()
-            .spawn((ShapeField::CellSize, ScrubNumberInputValue::F32(1.0)))
+            .spawn((ShapeField::CellSize, NumericValue::F32(1.0)))
             .id();
 
         for value in [3.0, 2.5] {
@@ -3541,9 +3577,9 @@ mod tests {
             app.update();
         }
 
-        let synced = app.world().get::<ScrubNumberInputValue>(entity).unwrap();
+        let synced = app.world().get::<NumericValue>(entity).unwrap();
         assert!(
-            matches!(synced, ScrubNumberInputValue::F32(v) if (v - 2.5).abs() < 1e-3),
+            matches!(synced, NumericValue::F32(v) if (v - 2.5).abs() < 1e-3),
             "every tick moves the chip, got {synced:?}"
         );
     }
@@ -3557,7 +3593,7 @@ mod tests {
         app.add_observer(on_shape_scrub_change);
         let entity = app
             .world_mut()
-            .spawn((ShapeField::CellSize, ScrubNumberInputValue::F32(1.0)))
+            .spawn((ShapeField::CellSize, NumericValue::F32(1.0)))
             .id();
 
         app.world_mut().trigger(ValueChange::<f32> {
@@ -3567,9 +3603,9 @@ mod tests {
         });
         app.update();
 
-        let synced = app.world().get::<ScrubNumberInputValue>(entity).unwrap();
+        let synced = app.world().get::<NumericValue>(entity).unwrap();
         assert!(
-            matches!(synced, ScrubNumberInputValue::F32(v) if (v - MIN_CELL_SIZE).abs() < 1e-3),
+            matches!(synced, NumericValue::F32(v) if (v - MIN_CELL_SIZE).abs() < 1e-3),
             "a drag below the floor shows the floor, got {synced:?}"
         );
     }

@@ -1,6 +1,6 @@
 //! A short, horizontal toe plant on an explicitly authored two-bone leg.
 use super::{
-    AnimationGraphBound, AnimationGraphHandle, AnimationGraphPlayback, GaitFoot, GaitFootstep,
+    AnimationGraphBound, BlendGraphHandle, AnimationGraphPlayback, GaitFoot, GaitFootstep,
 };
 use bevy::{app::AnimationSystems, prelude::*};
 use serde::{Deserialize, Serialize};
@@ -295,7 +295,7 @@ fn apply(
     time: Res<Time>,
     mut events: MessageReader<GaitFootstep>,
     mut rigs: Query<(Entity, &AnimationGraphPlayback, &mut AnimationGraphBound)>,
-    installed: Query<&AnimationGraphHandle>,
+    installed: Query<&BlendGraphHandle>,
     mut poses: ParamSet<(TransformHelper, Query<&mut Transform>)>,
     mut previous: ResMut<PreviousRotations>,
 ) {

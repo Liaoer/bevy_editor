@@ -327,14 +327,14 @@ fn check_playback(path: &'static str) {
             let pure = game.world().get::<AnimationGraphBound>(walking).unwrap();
             let graph = game
                 .world()
-                .resource::<Assets<AnimationGraph>>()
+                .resource::<Assets<BlendGraph>>()
                 .get(&pure.graph)
                 .unwrap();
             let player = game.world().get::<AnimationPlayer>(pure.player).unwrap();
             let mut gains: Vec<_> = graph
                 .nodes()
                 .filter_map(|n| match &graph[n].node_type {
-                    bevy::animation::graph::AnimationNodeType::Clip(_) => {
+                    bevy::animation::graph::BlendNodeType::Clip(_) => {
                         Some(player.animation(n).unwrap().weight())
                     }
                     _ => None,

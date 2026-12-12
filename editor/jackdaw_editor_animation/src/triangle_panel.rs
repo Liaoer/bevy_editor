@@ -613,7 +613,7 @@ fn live(
         &AnimationGraphPlayback,
         &AnimationGraphBound,
     )>,
-    players: Query<(&AnimationPlayer, &AnimationGraphHandle)>,
+    players: Query<(&AnimationPlayer, &BlendGraphHandle)>,
     sliders: Query<(Entity, &ParameterControl, &SliderValue)>,
     mut commands: Commands,
     mut cursors: Query<(&Cursor, &mut Node)>,

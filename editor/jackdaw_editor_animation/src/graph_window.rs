@@ -618,7 +618,7 @@ fn sync_applied_weight(
         &AnimationGraphPlayback,
         &jackdaw_animation_runtime::AnimationGraphBound,
     )>,
-    players: Query<(&AnimationPlayer, &AnimationGraphHandle)>,
+    players: Query<(&AnimationPlayer, &BlendGraphHandle)>,
     mut labels: Query<(&AppliedWeight, &mut Text)>,
     mut nodes: Query<&mut Node>,
 ) {

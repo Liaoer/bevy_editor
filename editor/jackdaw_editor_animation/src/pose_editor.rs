@@ -721,7 +721,7 @@ fn show_applied(
     selection: Res<jackdaw_editor_core::selection::Selection>,
     rigs: Query<(Entity, &AnimationGraphRef)>,
     bindings: Query<(&AnimationGraphBound, &AnimationGraphPlayback)>,
-    players: Query<(&AnimationPlayer, &AnimationGraphHandle)>,
+    players: Query<(&AnimationPlayer, &BlendGraphHandle)>,
     mut labels: Query<(&Applied, &mut Text)>,
 ) {
     if labels.is_empty() {

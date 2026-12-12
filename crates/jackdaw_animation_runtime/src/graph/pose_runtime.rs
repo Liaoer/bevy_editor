@@ -44,7 +44,7 @@ channel!(Scale, Vector, Vec3);
 #[derive(Debug)]
 enum Op {
     Provider(Box<dyn PoseKernel>, Vec<PoseType>, PoseType),
-    Clip(AnimationNodeIndex, Vec<Option<VariableCurve>>),
+    Clip(BlendNodeIndex, Vec<Option<VariableCurve>>),
     Float(String),
     Alias(usize),
     Line(Vec<f32>),
@@ -73,7 +73,7 @@ pub(super) struct Program {
     frame: Frame,
     work: Vec<Vec<Option<Value>>>,
     floats: Vec<f32>,
-    output: AnimationNodeIndex,
+    output: BlendNodeIndex,
 }
 
 pub(super) fn compile(
@@ -81,7 +81,7 @@ pub(super) fn compile(
     def: &AnimationGraphDef,
     files: &HashMap<&str, &Gltf>,
     clips: &mut Assets<AnimationClip>,
-    graph: &mut AnimationGraph,
+    graph: &mut BlendGraph,
     root: Entity,
     rig: &overlay::RigTargets,
     providers: &PoseNodeRegistry,
@@ -483,7 +483,7 @@ impl Program {
 pub(crate) fn evaluate(
     time: Res<Time>,
     rigs: Query<(&mut AnimationGraphBound, &AnimationParams)>,
-    players: Query<(&AnimationPlayer, &AnimationGraphHandle)>,
+    players: Query<(&AnimationPlayer, &BlendGraphHandle)>,
 ) {
     for (mut bound, params) in rigs {
         let Ok((p, h)) = players.get(bound.player) else {

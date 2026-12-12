@@ -544,7 +544,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
         Ok(root) => root,
         Err(code) => return code,
     };
-    match build_project(&root, cache.as_deref()) {
+    match build_project(&root, cache.as_deref(), SchemaNeed::Required) {
         Ok(_) => ExitCode::SUCCESS,
         Err(code) => code,
     }
@@ -580,7 +580,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
         Ok(root) => root,
         Err(code) => return code,
     };
-    let binary = match build_project(&root, None) {
+    let binary = match build_project(&root, None, SchemaNeed::Optional) {
         Ok(Some(binary)) => binary,
         Ok(None) => {
             eprintln!(
@@ -619,10 +619,21 @@ fn resolve_root(args: &[String]) -> Result<PathBuf, ExitCode> {
     })
 }
 
-/// Build the project at `root`: a game as its own binary with its schema
-/// persisted, a project that is only an extension against the SDK. Returns
-/// the game's binary, or `None` for an extension.
-fn build_project(root: &Path, extension_cache: Option<&Path>) -> Result<Option<PathBuf>, ExitCode> {
+/// Whether a build that produced a binary but no schema counts as a failure.
+#[derive(Clone, Copy)]
+enum SchemaNeed {
+    Required,
+    Optional,
+}
+
+/// Build the project at `root`: a game as its own binary, with its schema
+/// persisted when the game reports one, a project that is only an extension
+/// against the SDK. Returns the game's binary, or `None` for an extension.
+fn build_project(
+    root: &Path,
+    extension_cache: Option<&Path>,
+    schema: SchemaNeed,
+) -> Result<Option<PathBuf>, ExitCode> {
     let is_extension = bootstrap::project_needs_sdk(root);
     if extension_cache.is_some() && !is_extension {
         eprintln!("jd build: --extension-cache requires an editor extension project");
@@ -654,11 +665,19 @@ fn build_project(root: &Path, extension_cache: Option<&Path>) -> Result<Option<P
     };
     match build_project_binary(&spec, &jackdaw_dir, &mut report) {
         Ok(build) => {
-            let components = build
-                .schema
-                .as_ref()
-                .map(|s| s.components.len())
-                .unwrap_or(0);
+            let Some(reported) = &build.schema else {
+                return match schema {
+                    SchemaNeed::Required => {
+                        eprintln!(
+                            "jackdaw build: failed: the game was built at {} but did not report its types",
+                            build.binary.display()
+                        );
+                        Err(ExitCode::FAILURE)
+                    }
+                    SchemaNeed::Optional => Ok(Some(build.binary)),
+                };
+            };
+            let components = reported.components.len();
             println!(
                 "jackdaw build: ok ({components} components); binary at {}, schema at {}",
                 build.binary.display(),

@@ -28,10 +28,10 @@ use std::{
 use bevy::{
     animation::{
         ActiveAnimation, AnimationClip, RepeatAnimation,
-        graph::{AnimationGraph, AnimationGraphHandle, AnimationNodeIndex},
+        graph::{BlendGraph, BlendGraphHandle, BlendNodeIndex},
         transition::AnimationTransitions,
     },
-    asset::{AssetLoader, LoadContext, io::Reader},
+    asset::{AssetLoader, AssetPath, LoadContext, io::Reader},
     gltf::Gltf,
     prelude::*,
     reflect::{FromReflect, TypePath, TypeRegistry, TypeRegistryArc},
@@ -453,7 +453,7 @@ struct BoundClip {
     stride_metres: f32,
     contacts: Option<GaitContacts>,
     /// The clip's leaf in the Bevy graph.
-    node: AnimationNodeIndex,
+    node: BlendNodeIndex,
     /// Parameter value at which this clip carries the whole state.
     threshold: f32,
     /// Seconds the clip runs for, which an exit time is read against.
@@ -489,7 +489,7 @@ struct BoundState {
     legs: [Option<foot_lock::Leg>; 2],
     gait_phase: Option<f64>,
     /// The node a transition plays: the clip's leaf, or the blend above them.
-    node: AnimationNodeIndex,
+    node: BlendNodeIndex,
     /// Whether `node` is a blend, whose weight lives in the graph asset rather
     /// than on the player.
     blend: bool,
@@ -519,7 +519,7 @@ pub struct AnimationGraphBound {
     /// The skeleton root, which carries the [`AnimationPlayer`].
     pub player: Entity,
     /// The Bevy graph the states were compiled into.
-    pub graph: Handle<AnimationGraph>,
+    pub graph: Handle<BlendGraph>,
     /// One entry per state that compiled, in the order the file declared them.
     states: Vec<BoundState>,
     /// Where each state's name lands in `states`.
@@ -613,7 +613,7 @@ impl AnimationGraphBound {
         &self,
         player: &AnimationPlayer,
         state: &str,
-    ) -> Option<(&str, &str, AnimationNodeIndex)> {
+    ) -> Option<(&str, &str, BlendNodeIndex)> {
         let bound = self.states.get(*self.by_name.get(state)?)?;
         let clip = leading_clip(player, bound)?;
         Some((clip.source.as_str(), clip.clip.as_str(), clip.node))
@@ -682,7 +682,7 @@ impl AnimationGraphBound {
     }
 
     /// The node a state plays, when the state compiled.
-    pub fn node(&self, state: &str) -> Option<AnimationNodeIndex> {
+    pub fn node(&self, state: &str) -> Option<BlendNodeIndex> {
         self.by_name
             .get(state)
             .map(|&index| self.states[index].node)
@@ -746,20 +746,68 @@ impl AssetLoader for AnimationGraphLoader {
         _settings: &Self::Settings,
         load_context: &mut LoadContext<'_>,
     ) -> Result<Self::Asset, Self::Error> {
-        let mut bytes = Vec::new();
-        reader
-            .read_to_end(&mut bytes)
-            .await
-            .map_err(|err| AnimationGraphLoadError::Io(err.to_string()))?;
-        let text = jackdaw_bsn::document_text_from_bytes(&bytes, load_context.path().path())
-            .map_err(|err| AnimationGraphLoadError::Parse(err.to_string()))?;
-        let def = parse_animation_graph(&text, &self.registry.read())?;
-        Ok(AnimationGraphAsset { def })
+        read_graph(reader, load_context.path().path(), &self.registry).await
     }
 
     fn extensions(&self) -> &[&str] {
-        &["animgraph.bsn", "animgraph.bsb"]
+        GRAPH_EXTENSIONS
     }
+}
+
+/// The extensions [`AnimationGraphLoader`] claims.
+const GRAPH_EXTENSIONS: &[&str] = &["animgraph.bsn", "animgraph.bsb"];
+
+async fn read_graph(
+    reader: &mut dyn Reader,
+    path: &std::path::Path,
+    registry: &TypeRegistryArc,
+) -> Result<AnimationGraphAsset, AnimationGraphLoadError> {
+    let mut bytes = Vec::new();
+    reader
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|err| AnimationGraphLoadError::Io(err.to_string()))?;
+    let text = jackdaw_bsn::document_text_from_bytes(&bytes, path)
+        .map_err(|err| AnimationGraphLoadError::Parse(err.to_string()))?;
+    let def = parse_animation_graph(&text, &registry.read())?;
+    Ok(AnimationGraphAsset { def })
+}
+
+/// Load the graph file at `path`.
+///
+/// The asset server picks a loader by the file's extension alone, so only a
+/// file named `<name>.animgraph.bsn` or `.animgraph.bsb` reaches
+/// [`AnimationGraphLoader`]. A graph file under any other name says what it
+/// is in its header and is read here instead; it is not reloaded when the
+/// file changes.
+pub fn load_animation_graph(
+    asset_server: &AssetServer,
+    registry: &TypeRegistryArc,
+    path: &str,
+) -> Handle<AnimationGraphAsset> {
+    let asset_path = AssetPath::parse(path).into_owned();
+    let named_as_graph = asset_path.path().file_name().is_some_and(|name| {
+        let name = name.to_string_lossy();
+        GRAPH_EXTENSIONS
+            .iter()
+            .any(|extension| name.ends_with(&format!(".{extension}")))
+    });
+    if named_as_graph {
+        return asset_server.load(asset_path);
+    }
+    let server = asset_server.clone();
+    let registry = registry.clone();
+    asset_server.add_async(async move {
+        let source = server
+            .get_source(asset_path.source())
+            .map_err(|err| AnimationGraphLoadError::Io(err.to_string()))?;
+        let mut reader = source
+            .reader()
+            .read(asset_path.path_cow())
+            .await
+            .map_err(|err| AnimationGraphLoadError::Io(err.to_string()))?;
+        read_graph(&mut *reader, asset_path.path(), &registry).await
+    })
 }
 
 /// Read the [`AnimationGraphDef`] a BSN document carries as its root.
@@ -900,12 +948,13 @@ pub(crate) struct RefreshGraphClips;
 pub(crate) fn bind_animation_graphs(
     mut commands: Commands,
     asset_server: Res<AssetServer>,
+    registry: Res<AppTypeRegistry>,
     assets: Res<Assets<AnimationGraphAsset>>,
     gltfs: Res<Assets<Gltf>>,
     mut clips: ResMut<Assets<AnimationClip>>,
     rig_targets: overlay::RigTargets,
-    mut graphs: ResMut<Assets<AnimationGraph>>,
-    mut graph_events: MessageWriter<AssetEvent<AnimationGraph>>,
+    mut graphs: ResMut<Assets<BlendGraph>>,
+    mut graph_events: MessageWriter<AssetEvent<BlendGraph>>,
     providers: Res<pose_extension::PoseNodeRegistry>,
     mut unbound: Query<
         (
@@ -920,7 +969,7 @@ pub(crate) fn bind_animation_graphs(
         Or<(Without<AnimationGraphBound>, With<RefreshGraphClips>)>,
     >,
     parents: Query<&ChildOf>,
-    players: Query<(&AnimationPlayer, &AnimationGraphHandle)>,
+    players: Query<(&AnimationPlayer, &BlendGraphHandle)>,
 ) {
     let children = &rig_targets.children;
     let names = &rig_targets.names;
@@ -933,7 +982,11 @@ pub(crate) fn bind_animation_graphs(
         let Some(source) = source else {
             commands
                 .entity(entity)
-                .insert(AnimationGraphSource(asset_server.load(&graph_ref.path)));
+                .insert(AnimationGraphSource(load_animation_graph(
+                    &asset_server,
+                    &registry.0,
+                    &graph_ref.path,
+                )));
             continue;
         };
         let Some(def) = assets.get(&source.0).map(|asset| &asset.def) else {
@@ -990,7 +1043,7 @@ pub(crate) fn bind_animation_graphs(
             continue;
         };
 
-        let mut graph = AnimationGraph::new();
+        let mut graph = BlendGraph::new();
         let mut overlay_diagnostics = HashMap::new();
         let mut states = Vec::new();
         let mut by_name = HashMap::new();
@@ -1185,7 +1238,7 @@ pub(crate) fn bind_animation_graphs(
 
         commands
             .entity(root)
-            .insert((player, AnimationGraphHandle(graph.clone()), transitions));
+            .insert((player, BlendGraphHandle(graph.clone()), transitions));
 
         let mut params = params.cloned().unwrap_or_default();
         for parameter in &def.parameters {
@@ -1218,7 +1271,7 @@ pub(crate) fn bind_animation_graphs(
 // A source edit can change which authored samples or states compile. Preserve
 // active node indices only when they still mean the same thing.
 fn same_clip_layout(old: &[BoundState], new: &[BoundState]) -> bool {
-    fn sample(s: &BoundClip) -> (AnimationNodeIndex, &str, &str) {
+    fn sample(s: &BoundClip) -> (BlendNodeIndex, &str, &str) {
         (s.node, &s.source, &s.clip)
     }
     old.len() == new.len()
@@ -1229,11 +1282,11 @@ fn same_clip_layout(old: &[BoundState], new: &[BoundState]) -> bool {
         })
 }
 
-fn refresh_clip_nodes(live: &mut AnimationGraph, new: &AnimationGraph) -> bool {
-    use bevy::animation::graph::AnimationNodeType;
+fn refresh_clip_nodes(live: &mut BlendGraph, new: &BlendGraph) -> bool {
+    use bevy::animation::graph::BlendNodeType;
     fn edges(
-        g: &AnimationGraph,
-    ) -> impl Iterator<Item = (AnimationNodeIndex, AnimationNodeIndex)> + '_ {
+        g: &BlendGraph,
+    ) -> impl Iterator<Item = (BlendNodeIndex, BlendNodeIndex)> + '_ {
         g.graph.raw_edges().iter().map(|e| (e.source(), e.target()))
     }
     if live.root != new.root
@@ -1250,8 +1303,8 @@ fn refresh_clip_nodes(live: &mut AnimationGraph, new: &AnimationGraph) -> bool {
         return false;
     }
     for (a, b) in live.graph.node_weights_mut().zip(new.graph.node_weights()) {
-        if let AnimationNodeType::Clip(clip) = &b.node_type {
-            a.node_type = AnimationNodeType::Clip(clip.clone());
+        if let BlendNodeType::Clip(clip) = &b.node_type {
+            a.node_type = BlendNodeType::Clip(clip.clone());
         }
     }
     true
@@ -1364,7 +1417,7 @@ pub(crate) fn advance_animation_graphs(
     mut commands: Commands,
     time: Res<Time>,
     assets: Res<Assets<AnimationGraphAsset>>,
-    mut graphs: ResMut<Assets<AnimationGraph>>,
+    mut graphs: ResMut<Assets<BlendGraph>>,
     mut graphed: Query<(
         Entity,
         &AnimationGraphSource,
@@ -1375,7 +1428,7 @@ pub(crate) fn advance_animation_graphs(
     mut players: Query<(
         &mut AnimationPlayer,
         &mut AnimationTransitions,
-        &AnimationGraphHandle,
+        &BlendGraphHandle,
     )>,
     mut finished: MessageWriter<AnimationStateFinished>,
     mut steps: MessageWriter<GaitFootstep>,
@@ -1516,7 +1569,7 @@ fn compile_state(
     state: &AnimationGraphState,
     files: &HashMap<&str, &Gltf>,
     clips: &Assets<AnimationClip>,
-    graph: &mut AnimationGraph,
+    graph: &mut BlendGraph,
 ) -> Option<BoundState> {
     match &state.motion {
         AnimationMotion::PoseGraph(_) => None,
@@ -1816,12 +1869,12 @@ fn write_weights(
     bound: &mut AnimationGraphBound,
     params: &AnimationParams,
     player: &mut AnimationPlayer,
-    graphs: &mut Assets<AnimationGraph>,
+    graphs: &mut Assets<BlendGraph>,
     delta: f32,
     commands: &mut Commands,
-    mut step: impl FnMut(AnimationNodeIndex, GaitFoot, u32),
+    mut step: impl FnMut(BlendNodeIndex, GaitFoot, u32),
 ) {
-    let mut shares: Vec<(AnimationNodeIndex, f32)> = Vec::new();
+    let mut shares: Vec<(BlendNodeIndex, f32)> = Vec::new();
     for state in bound.states.iter_mut().filter(|state| state.blend) {
         shares.push((
             state.node,

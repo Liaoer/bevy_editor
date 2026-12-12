@@ -13,14 +13,14 @@ pub(super) struct BoundOverlay {
     neutral_channels: Vec<(Entity, NeutralChannel)>,
     pub(super) inputs: Vec<AssetId<AnimationClip>>,
     pub(super) blend: Option<UpperBlend>,
-    pub(super) base: AnimationNodeIndex,
-    pub(super) overlay: AnimationNodeIndex,
+    pub(super) base: BlendNodeIndex,
+    pub(super) overlay: BlendNodeIndex,
 }
 
 #[derive(Debug)]
 pub(super) struct UpperBlend {
     pub(super) weight_parameter: String,
-    pub(super) samples: Vec<AnimationNodeIndex>,
+    pub(super) samples: Vec<BlendNodeIndex>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,7 +98,7 @@ impl BoundOverlay {
 pub(crate) fn release_discarded_binding(
     discard: On<Discard<AnimationGraphBound>>,
     bindings: Query<&AnimationGraphBound>,
-    players: Query<(&AnimationPlayer, &AnimationGraphHandle)>,
+    players: Query<(&AnimationPlayer, &BlendGraphHandle)>,
     mut commands: Commands,
 ) {
     let Ok(bound) = bindings.get(discard.entity) else {
@@ -210,7 +210,7 @@ pub(super) fn compile(
     root: Entity,
     files: &HashMap<&str, &Gltf>,
     clips: &mut Assets<AnimationClip>,
-    graph: &mut AnimationGraph,
+    graph: &mut BlendGraph,
     rig: &RigTargets,
     commands: &mut Commands,
 ) -> Option<BoundState> {

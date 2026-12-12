@@ -439,7 +439,7 @@ fn blend_points_round_trip_and_undo_one_threshold_change() {
 
 #[test]
 fn jan_preview_and_game_parameters_drive_the_same_walk_run_pose() {
-    use bevy::animation::graph::{AnimationGraph, AnimationNodeType};
+    use bevy::animation::graph::{BlendGraph, BlendNodeType};
     use bevy::world_serialization::WorldAssetRoot;
     use jackdaw_animation_runtime::{
         AnimationGraphAsset, AnimationGraphBound, AnimationGraphSource,
@@ -594,10 +594,10 @@ fn jan_preview_and_game_parameters_drive_the_same_walk_run_pose() {
         let [a,b] = [preview,game].map(|rig| {
             let w = app.world();
             let bound = w.get::<AnimationGraphBound>(rig).unwrap();
-            let graph = w.resource::<Assets<AnimationGraph>>().get(&bound.graph).unwrap();
+            let graph = w.resource::<Assets<BlendGraph>>().get(&bound.graph).unwrap();
             let player = w.get::<AnimationPlayer>(bound.player).unwrap();
             for (handle, expected) in [(&walk,walk_weight),(&run,1.0-walk_weight)] {
-                let node = graph.nodes().find(|&n| matches!(&graph[n].node_type, AnimationNodeType::Clip(h) if h == handle)).unwrap();
+                let node = graph.nodes().find(|&n| matches!(&graph[n].node_type, BlendNodeType::Clip(h) if h == handle)).unwrap();
                 assert!((player.animation(node).unwrap().weight()-expected).abs() < 0.0001);
             }
             let mut todo = vec![rig];
@@ -771,10 +771,10 @@ fn jan_gait_sync_keeps_one_contact_clock_through_the_walk_run_crossover() {
     let skeleton = bound.player;
     let compiled = app
         .world()
-        .resource::<Assets<AnimationGraph>>()
+        .resource::<Assets<BlendGraph>>()
         .get(&bound.graph)
         .unwrap();
-    let walk_node=compiled.nodes().find(|&n|matches!(&compiled[n].node_type,bevy::animation::graph::AnimationNodeType::Clip(h) if h==&walk)).unwrap();
+    let walk_node=compiled.nodes().find(|&n|matches!(&compiled[n].node_type,bevy::animation::graph::BlendNodeType::Clip(h) if h==&walk)).unwrap();
     let mut prev = positions(&app);
     let mut path_lengths = [0.0; 2];
     let mut stance = None;

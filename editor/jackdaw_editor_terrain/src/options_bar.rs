@@ -8,12 +8,12 @@ use bevy::input_focus::InputFocus;
 use bevy::picking::hover::Hovered;
 use bevy::prelude::*;
 use bevy::ui::Checked;
-use bevy::ui_widgets::ValueChange;
+use bevy::ui_widgets::{NumericValue, ValueChange};
 use jackdaw_api::prelude::*;
 use jackdaw_feathers::{
     button::{self, ButtonProps, ButtonVariant},
     combobox::{self, ComboBoxChangeEvent},
-    number_input::is_focused_for_editing,
+    number_input::{NumberEdit, NumberEdits, is_focused_for_editing},
     tokens,
     tooltip::Tooltip,
 };
@@ -611,7 +611,7 @@ fn spawn_color_paint_bar(
 
     let swatch = spawn_bar_group(commands, parent);
     commands.entity(swatch).insert((
-        Tooltip::title("Tint colour").with_description(
+        Tooltip::title("Tint color").with_description(
             "The colour the brush eases cells toward. Ctrl paints white, which is \
              the layer's identity and so its eraser.",
         ),
@@ -619,26 +619,20 @@ fn spawn_color_paint_bar(
     ));
     let [r, g, b] = paint.tint_color;
     commands
-        .spawn((
-            jackdaw_feathers::color_picker::color_picker(
-                jackdaw_feathers::color_picker::ColorPickerProps::new().with_color([
-                    f32::from(r) / 255.0,
-                    f32::from(g) / 255.0,
-                    f32::from(b) / 255.0,
-                    1.0,
-                ]),
-            ),
-            ChildOf(swatch),
+        .spawn_scene(jackdaw_feathers::color_picker::color_picker(
+            Color::srgb_u8(r, g, b),
         ))
+        .insert(ChildOf(swatch))
         .observe(
-            |event: On<jackdaw_feathers::color_picker::ColorPickerChangeEvent>,
-             mut commands: Commands| {
-                let [r, g, b, _] = event.color;
+            |event: On<jackdaw_feathers::color_picker::ColorPickerEdit>, mut commands: Commands| {
+                let Srgba {
+                    red, green, blue, ..
+                } = event.color.to_srgba();
                 commands
                     .operator(TerrainPaintTintOp::ID)
-                    .param("r", f64::from(r))
-                    .param("g", f64::from(g))
-                    .param("b", f64::from(b))
+                    .param("r", f64::from(red))
+                    .param("g", f64::from(green))
+                    .param("b", f64::from(blue))
                     .settings(CallOperatorSettings {
                         creates_history_entry: false,
                         execution_context: ExecutionContext::Invoke,
@@ -1219,9 +1213,14 @@ fn on_scrub_value_change(
     mut brush_settings: ResMut<TerrainBrushSettings>,
     mut paint_state: ResMut<TerrainPaintState>,
     selection: Res<Selection>,
+    edits: NumberEdits,
     mut commands: Commands,
 ) {
     let source = event.event_target();
+    let edit = edits.read(source, f64::from(event.value), event.is_final);
+    if edit == NumberEdit::Ignore {
+        return;
+    }
     if let Ok(&field) = brush_bindings.get(source) {
         match field {
             BrushField::Radius => brush_settings.radius = event.value,
@@ -1264,7 +1263,7 @@ fn on_scrub_value_change(
         return;
     }
     if let Ok(&field) = quant_bindings.get(source) {
-        if !event.is_final {
+        if edit != NumberEdit::Commit {
             return;
         }
         let Some(entity) = selection.primary() else {
@@ -1353,9 +1352,7 @@ fn sync_brush_fields(
             if is_focused_for_editing(world, entity, focus) {
                 continue;
             }
-            world.entity_mut(entity).insert(
-                jackdaw_feathers::number_input::ScrubNumberInputValue::F32(value),
-            );
+            world.entity_mut(entity).insert(NumericValue::F32(value));
         }
     });
 }
@@ -1398,9 +1395,7 @@ fn sync_texture_opacity_field(
             if is_focused_for_editing(world, entity, focus) {
                 continue;
             }
-            world.entity_mut(entity).insert(
-                jackdaw_feathers::number_input::ScrubNumberInputValue::F32(value),
-            );
+            world.entity_mut(entity).insert(NumericValue::F32(value));
         }
     });
 }

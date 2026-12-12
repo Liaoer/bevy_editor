@@ -199,6 +199,23 @@ fn apply_previewed_value(
     }
 }
 
+/// Put back on every target of a previewed gesture the value it held when the
+/// gesture began, and close the gesture without recording anything.
+pub(crate) fn field_edit_cancel(world: &mut World, type_path: &str, field_path: &str) {
+    if crate::definition_assets::cancel_definition_field(world, type_path, field_path) {
+        return;
+    }
+    for target in field_edit_session_targets(world) {
+        match peek_live_at_begin(world, target, type_path, field_path) {
+            Some(start) => {
+                jackdaw_bsn::write_live_field(world, target, type_path, field_path, &start);
+            }
+            None => mirror_document_field(world, target, type_path, field_path),
+        }
+    }
+    clear_field_edit_session(world, type_path, field_path);
+}
+
 /// Whether a field-edit gesture on `entity` is still open.
 pub(crate) fn field_edit_is_open(
     world: &World,
@@ -281,11 +298,9 @@ pub(crate) fn try_field_edit_commit(
             Ok(edit) => edits.push(edit),
             Err(FieldEditSkip::Unchanged) => {
                 unchanged = true;
-                // A drag released where it began: the document is right, the
-                // entity still holds the drag's last tick.
-                if crate::play_sync::drag_is_open(world, target, type_path, field_path) {
-                    apply_previewed_value(world, target, type_path, field_path, new_json);
-                }
+                // A drag that ends or is cancelled where it began: the document
+                // is right, the entity may still hold the drag's last tick.
+                apply_previewed_value(world, target, type_path, field_path, new_json);
             }
             Err(FieldEditSkip::Previewed) => {
                 refused.get_or_insert(previewed(type_path));
@@ -2985,17 +3000,15 @@ pub(crate) fn live_bsn_field(
     type_path: &str,
     field_path: &str,
 ) -> Option<jackdaw_bsn::BsnValue> {
-    use bevy::reflect::GetPath;
-
     let registry = world.resource::<AppTypeRegistry>().clone();
     let registry = registry.read();
     let registration = registry.get_with_type_path(type_path)?;
     let reflect_component = registration.data::<ReflectComponent>()?;
     let entity_ref = world.get_entity(entity).ok()?;
     let component = reflect_component.reflect(entity_ref)?;
-    let field = component.reflect_path(field_path).ok()?;
+    let field = read_field_path(component.as_partial_reflect(), field_path)?;
     AssetReferences::new(world)
-        .document_value(field.as_partial_reflect(), &registry)
+        .document_value(field, &registry)
         .ok()
 }
 
@@ -3702,7 +3715,7 @@ mod set_bsn_field_tests {
         );
 
         assert!(matches!(
-            app.world().get::<TextFont>(entity).map(|font| font.font_size),
+            app.world().get::<TextFont>(entity).map(|font| font.font_size.clone()),
             Some(FontSize::Rem(size)) if size == 1.5
         ));
         assert!(matches!(
@@ -3717,7 +3730,7 @@ mod set_bsn_field_tests {
             "undo takes back the whole variant the edit authored"
         );
         assert!(matches!(
-            app.world().get::<TextFont>(entity).map(|font| font.font_size),
+            app.world().get::<TextFont>(entity).map(|font| font.font_size.clone()),
             Some(FontSize::Rem(size)) if size == 1.0
         ));
     }

@@ -6,13 +6,15 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
+use bevy::feathers::controls::FeathersListRow;
 use bevy::feathers::theme::ThemedText;
 use bevy::prelude::*;
-use bevy::ui_widgets::ToggleChecked;
 use jackdaw_api::prelude::*;
-use jackdaw_feathers::panel_card::DisclosureSection;
+use jackdaw_feathers::icons::IconFont;
+use jackdaw_feathers::panel_card::{
+    PanelCardCollapseState, PanelCardProps, PanelCards, panel_card_open, spawn_panel_card,
+};
 use jackdaw_feathers::tokens;
-use jackdaw_widgets::collapsible::CollapsibleSection;
 
 use crate::EditorEntity;
 use crate::game_query::{GameEntities, GameQueries, GameQuery, ask_game};
@@ -93,21 +95,19 @@ pub(crate) fn add_to_extension(ctx: &mut ExtensionContext) {
 )]
 pub(crate) fn hierarchy_runtime_group(
     params: In<OperatorParameters>,
-    sections: Query<(Entity, &CollapsibleSection), With<RuntimeGroupSection>>,
-    toggles: Query<(Entity, &DisclosureSection)>,
+    sections: Query<Entity, With<RuntimeGroupSection>>,
+    cards: PanelCards,
     mut commands: Commands,
 ) -> OperatorResult {
     if sections.is_empty() {
         return OperatorResult::Cancelled;
     }
-    for (section, state) in &sections {
-        let open = params.as_bool("on").unwrap_or(state.collapsed);
-        if open != state.collapsed {
+    for section in &sections {
+        let Some(open) = cards.is_open(section) else {
             continue;
-        }
-        if let Some((toggle, _)) = toggles.iter().find(|(_, link)| link.0 == section) {
-            commands.trigger(ToggleChecked { entity: toggle });
-        }
+        };
+        let wanted = params.as_bool("on").unwrap_or(!open);
+        cards.set_open(&mut commands, section, wanted);
     }
     OperatorResult::Finished
 }
@@ -162,8 +162,10 @@ pub(crate) fn sync_runtime_group(world: &mut World) -> Result {
 
     spawn_missing_sections(world);
 
-    let mut open = world.query::<(&CollapsibleSection, &RuntimeGroupSection)>();
-    let expanded = open.iter(world).any(|(state, _)| !state.collapsed);
+    let mut groups = world.query_filtered::<Entity, With<RuntimeGroupSection>>();
+    let expanded = groups
+        .iter(world)
+        .any(|section| panel_card_open(world, section) == Some(true));
     if !expanded {
         let mut group = world.resource_mut::<RuntimeGroup>();
         group.request = None;
@@ -197,17 +199,22 @@ fn spawn_missing_sections(world: &mut World) {
         .iter(world)
         .filter(|mount| !held.contains(mount))
         .collect();
+    let icon_font = world
+        .get_resource::<IconFont>()
+        .map(|font| font.0.clone())
+        .unwrap_or_default();
     for mount in bare {
         let mut commands = world.commands();
-        let (section, body) = jackdaw_feathers::collapsible::collapsible_section_open(
+        let card = spawn_panel_card(
             &mut commands,
-            "Runtime",
             mount,
-            false,
+            PanelCardProps::new("Runtime").default_collapsed(true),
+            &icon_font,
+            &PanelCardCollapseState::default(),
         );
-        commands.entity(section).insert((
+        commands.entity(card.section).insert((
             RuntimeGroupSection {
-                body,
+                body: card.body,
                 shown: None,
                 picked: None,
             },
@@ -382,9 +389,9 @@ fn spawn_row(commands: &mut Commands, body: Entity, row: &RuntimeRow) {
             depth,
         } => {
             let row = commands
-                .spawn((
+                .spawn_scene(bsn! { @FeathersListRow })
+                .insert((
                     RuntimeEntityRow(*entity),
-                    jackdaw_feathers::list_view::list_row(),
                     Node {
                         flex_direction: FlexDirection::Row,
                         align_items: AlignItems::Center,
@@ -477,8 +484,9 @@ pub fn runtime_group_labels(world: &mut World) -> Option<Vec<String>> {
 
 /// Whether a Runtime group is up and open.
 pub fn runtime_group_open(world: &mut World) -> Option<bool> {
-    let mut sections = world.query_filtered::<&CollapsibleSection, With<RuntimeGroupSection>>();
-    sections.iter(world).next().map(|state| !state.collapsed)
+    let mut sections = world.query_filtered::<Entity, With<RuntimeGroupSection>>();
+    let section = sections.iter(world).next()?;
+    panel_card_open(world, section)
 }
 
 #[cfg(test)]

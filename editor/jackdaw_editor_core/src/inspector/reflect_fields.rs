@@ -6,9 +6,8 @@ use bevy::{
     ecs::reflect::{AppTypeRegistry, ReflectComponent},
     feathers::{
         controls::{
-            ColorChannel, ColorPlaneValue, ColorSwatchValue, FeathersCheckbox, FeathersColorPlane,
-            FeathersColorSlider, FeathersColorSwatch, FeathersListRow, FeathersListView,
-            FeathersListViewProps, FeathersTextInput, FeathersTextInputContainer, SliderBaseColor,
+            FeathersCheckbox, FeathersListRow, FeathersListView, FeathersListViewProps,
+            FeathersNumberInput, FeathersTextInput, FeathersTextInputContainer, NumberInputStep,
         },
         theme::ThemedText,
     },
@@ -19,15 +18,18 @@ use bevy::{
     reflect::ReflectRef,
     text::{EditableText, TextEdit},
     ui::Checked,
-    ui_widgets::{Checkbox, SliderValue, ValueChange, observe},
+    ui_widgets::{Checkbox, NumericValue, ValueChange, observe},
 };
 use jackdaw_feathers::{
     button::{ButtonProps, ButtonSize, ButtonVariant, button},
+    color_picker::{
+        ColorEdit, ColorHexReadout, ColorPickerEdit, ColorPickerReadOnly, color_picker, hex_of,
+        in_space_of,
+    },
     combobox::{ComboBoxChangeEvent, ComboBoxSelectedIndex, combobox_with_selected},
     icons::Icon,
     number_input::{
-        NumberInputPrecision, NumberInputStep, ScrubNumberInput, ScrubNumberInputValue,
-        is_scrubbing_or_focused,
+        NumberEdit, NumberEdits, decimal_places, is_scrubbing_or_focused, whole_numbers,
     },
     tokens,
     tooltip::Tooltip,
@@ -37,9 +39,8 @@ use jackdaw_feathers::{
 // the X/Y/Z label are drawn by the number input widget itself.
 use bevy::feathers::tokens as feathers_tokens;
 
-/// Decimal places shown for drag-scrub float fields. Also seeds
-/// `NumberInputPrecision`, which the scrubber uses to round during a drag
-/// and to derive drag speed.
+/// Decimal places shown for drag-scrub float fields, which the widget also
+/// rounds a drag to and derives drag speed from.
 const NUMERIC_DISPLAY_PRECISION: i32 = 2;
 
 /// Rows a list or array field spawns before it summarises the rest. Every row
@@ -53,17 +54,6 @@ pub(super) const MAX_LIST_ROWS: usize = 32;
 fn round_numeric_display(value: f64) -> f64 {
     let factor = 10f64.powi(NUMERIC_DISPLAY_PRECISION);
     (value * factor).round() / factor
-}
-
-/// Read a [`ScrubNumberInputValue`] as an `f64` regardless of variant. The
-/// widget's own `as_f64` is private, so the inspector reads the public variants.
-fn scrub_value_as_f64(value: &ScrubNumberInputValue) -> f64 {
-    match value {
-        ScrubNumberInputValue::F32(v) => *v as f64,
-        ScrubNumberInputValue::F64(v) => *v,
-        ScrubNumberInputValue::I32(v) => *v as f64,
-        ScrubNumberInputValue::I64(v) => *v as f64,
-    }
 }
 
 use super::{FieldBinding, InspectorFieldRow, LengthField, MAX_REFLECT_DEPTH};
@@ -1215,8 +1205,9 @@ fn spawn_vec2_row(
     if integer {
         for (axis, value) in [(x, vec2.x), (y, vec2.y)] {
             commands.entity(axis).insert((
-                ScrubNumberInputValue::I64(value as i64),
+                NumericValue::I64(value as i64),
                 NumberInputStep(1.0),
+                whole_numbers(),
             ));
         }
     }
@@ -1340,11 +1331,11 @@ fn spawn_axis_input(
     disabled: bool,
 ) -> Entity {
     // One float input per vector component. The widget draws the colored sigil
-    // stripe and the X/Y/Z/W label; `ScrubNumberInputValue::F64` holds the
+    // stripe and the X/Y/Z/W label; `NumericValue::F64` holds the
     // component value. The `FieldBinding` carries the `.x`/`.y`/`.z`/`.w`
     // subfield path, so `on_numeric_value_change_f64` writes back the component.
     let mut field = commands.spawn_scene(bsn! {
-        @ScrubNumberInput { @sigil_color: {sigil_color}, @label_text: {label} }
+        @FeathersNumberInput { @sigil_color: {sigil_color}, @label_text: {label} }
     });
     field.insert((
         FieldBinding {
@@ -1353,8 +1344,8 @@ fn spawn_axis_input(
             field_path,
         },
         ChildOf(parent),
-        ScrubNumberInputValue::F64(round_numeric_display(value)),
-        NumberInputPrecision(NUMERIC_DISPLAY_PRECISION),
+        NumericValue::F64(round_numeric_display(value)),
+        decimal_places(NUMERIC_DISPLAY_PRECISION),
     ));
     if disabled {
         field.insert(bevy::ui::InteractionDisabled);
@@ -1515,76 +1506,20 @@ pub(super) fn spawn_card_field_row(
     }
 }
 
-/// Which channel a color sub-widget edits. `Plane` covers the red/blue plane
-/// picker; the rest are the per-channel sliders.
-#[derive(Clone, Copy, PartialEq)]
-enum ColorPart {
-    Plane,
-    Red,
-    Green,
-    Blue,
-    Alpha,
+/// Where a color field sends its edits: `(world, color, edit)`. Held on the
+/// picker and called by [`on_color_picker_edit`].
+#[derive(Component)]
+struct ColorCommit(Box<dyn Fn(&mut World, Color, ColorEdit) + Send + Sync>);
+
+/// The field a color picker in the inspector edits, so an undo or an outside
+/// write can be shown on it.
+#[derive(Component)]
+pub(crate) struct ColorFieldBinding {
+    source_entity: Entity,
+    type_path: String,
+    field_path: String,
 }
 
-/// Links a color sub-widget back to its field root so the global
-/// `ValueChange` observers can find the shared `ColorFieldState`.
-#[derive(Component)]
-pub(crate) struct ColorSubWidget {
-    root: Entity,
-    part: ColorPart,
-}
-
-/// The current sRGBA color for one inspector color field, held on the field
-/// root. The native color widgets do not self-update their values, so this is
-/// the app-owned source of truth that the observers read, mutate, and mirror
-/// back onto every sub-widget.
-#[derive(Component)]
-struct ColorFieldState {
-    rgba: [f32; 4],
-}
-
-/// Where a color field writes its committed sRGBA. Held on the field root and
-/// invoked by `commit_color_field` with `(world, rgba, is_final)`. This is the
-/// only binding-specific part of the color composite; different callers supply
-/// their own commit closure while sharing every widget and observer.
-#[derive(Component)]
-struct ColorCommit(Box<dyn Fn(&mut World, [f32; 4], bool) + Send + Sync>);
-
-/// Optional gate on a color field root. When present and it returns `true`, the
-/// shared plane/slider observers drop the edit before touching `ColorFieldState`
-/// or the sub-widgets, so a read-only field never moves. Absent means always
-/// editable. Callers that need the read-only case (reflect fields skip remote
-/// proxy targets) attach this; the observers stay binding-agnostic.
-#[derive(Component)]
-struct ColorCommitSkip(Box<dyn Fn(&World) -> bool + Send + Sync>);
-
-/// True when a color field root carries a `ColorCommitSkip` that vetoes the
-/// edit. Runs against the read-only world before an observer mutates state.
-fn color_edit_skipped(world: &World, root: Entity) -> bool {
-    world
-        .get::<ColorCommitSkip>(root)
-        .is_some_and(|skip| skip.0(world))
-}
-
-/// Marks the inner text entry of a color field's hex input and links it to the
-/// field root. The hex commit observers self-filter on this marker so the
-/// generic string-field commit path never runs for the hex box.
-#[derive(Component)]
-pub(crate) struct HexColorInput {
-    root: Entity,
-}
-
-/// Spawn a color-picker composite (label + swatch preview + hex entry + red/blue
-/// plane + RGBA sliders) under `parent`, seeded to `initial` sRGBA. The composite
-/// is binding-agnostic: every widget, the shared `ColorFieldState`, and the sync
-/// observers are the same regardless of where the value goes. `commit` receives
-/// `(world, rgba, is_final)` each time the color settles, so callers route the
-/// result wherever they need without touching the shared observer path. Returns
-/// the field root, which carries `ColorFieldState` and `ColorCommit`.
-///
-/// A picker given a `collapse` key shows only its label, hex and swatch until
-/// the swatch is clicked, the way a colour row reads in the other cards, and
-/// stays open across rebuilds while [`OpenColorRows`] holds the key.
 /// How a colour field shows its name.
 #[derive(Clone, Copy)]
 pub(crate) enum ColorLabel<'a> {
@@ -1594,54 +1529,30 @@ pub(crate) enum ColorLabel<'a> {
     Column(&'a str),
 }
 
+/// A color row under `parent`: its label, a swatch that opens the color
+/// picker, and the hex of the color. `commit` receives every edit of the
+/// picker. Returns the picker.
 pub(crate) fn spawn_color_picker(
     commands: &mut Commands,
     parent: Entity,
-    initial: [f32; 4],
+    initial: Color,
     label: ColorLabel,
     left_padding: f32,
-    collapse: Option<ColorRowKey>,
-    commit: impl Fn(&mut World, [f32; 4], bool) + Send + Sync + 'static,
+    commit: impl Fn(&mut World, Color, ColorEdit) + Send + Sync + 'static,
 ) -> Entity {
-    let rgba = initial;
-    let srgba = Srgba::new(rgba[0], rgba[1], rgba[2], rgba[3]);
-
-    // Field root: holds the shared color state and the commit callback that the
-    // sub-widget observers reach through `ColorSubWidget.root`.
-    let root = commands
-        .spawn((
-            Node {
-                flex_direction: FlexDirection::Column,
-                row_gap: px(tokens::SPACING_XS),
-                padding: UiRect::left(px(left_padding)),
-                width: Val::Percent(100.0),
-                ..Default::default()
-            },
-            ColorFieldState { rgba },
-            ColorCommit(Box::new(commit)),
-            ChildOf(parent),
-        ))
-        .id();
-
-    let column = matches!(label, ColorLabel::Column(_));
-    let header = commands
+    let row = commands
         .spawn((
             Node {
                 flex_direction: FlexDirection::Row,
                 align_items: AlignItems::Center,
-                justify_content: if column {
-                    JustifyContent::FlexStart
-                } else {
-                    JustifyContent::SpaceBetween
-                },
                 column_gap: px(tokens::SPACING_SM),
+                padding: UiRect::left(px(left_padding)),
                 width: Val::Percent(100.0),
                 ..Default::default()
             },
-            ChildOf(root),
+            ChildOf(parent),
         ))
         .id();
-
     let font = TextFont {
         font_size: tokens::TEXT_SIZE_SM,
         ..Default::default()
@@ -1650,15 +1561,15 @@ pub(crate) fn spawn_color_picker(
         ColorLabel::Inline(name) => {
             commands.spawn((
                 Text::new(format!("{name}:")),
-                font,
+                font.clone(),
                 TextColor(tokens::TEXT_TERTIARY),
-                ChildOf(header),
+                ChildOf(row),
             ));
         }
         ColorLabel::Column(name) => {
             commands.spawn((
                 Text::new(name),
-                font,
+                font.clone(),
                 TextColor(tokens::TEXT_SECONDARY),
                 Node {
                     width: px((tokens::FIELD_LABEL_WIDTH - left_padding).max(0.0)),
@@ -1667,149 +1578,42 @@ pub(crate) fn spawn_color_picker(
                     overflow: Overflow::clip(),
                     ..Default::default()
                 },
-                ChildOf(header),
+                ChildOf(row),
             ));
         }
     }
-
-    let swatch = commands
-        .spawn_scene(bsn! { @FeathersColorSwatch })
-        .insert((
-            ColorSwatchValue(Color::Srgba(srgba)),
-            ColorSubWidget {
-                root,
-                part: ColorPart::Plane,
-            },
-        ))
+    let picker = commands
+        .spawn_scene(color_picker(initial))
+        .insert((ColorCommit(Box::new(commit)), ChildOf(row)))
         .id();
+    commands.spawn((
+        Text::new(hex_of(initial)),
+        font,
+        TextColor(tokens::TEXT_TERTIARY),
+        ColorHexReadout(picker),
+        ChildOf(row),
+    ));
+    picker
+}
 
-    // Hex entry mirrors the current color as a 6- or 8-digit hex string and
-    // parses one back on commit. `HexColorInput` lands on the inner text entry
-    // via a deferred insert once the scene tree spawns.
-    let hex_container = commands
-        .spawn_scene(hex_input_scene())
-        .insert((
-            PendingFieldText(srgba.to_hex()),
-            BackgroundColor(tokens::ELEVATED_BG),
-        ))
-        .id();
-    let order = if column {
-        [swatch, hex_container]
-    } else {
-        [hex_container, swatch]
-    };
-    commands.entity(header).add_children(&order);
+/// Hand a picker's edit to the field it was built for.
+pub(crate) fn on_color_picker_edit(edit: On<ColorPickerEdit>, mut commands: Commands) {
+    let picker = edit.entity;
+    let color = edit.color;
+    let kind = edit.edit;
     commands.queue(move |world: &mut World| {
-        let mut descendants: Vec<Entity> = Vec::new();
-        if let Ok(children) = world.query::<&Children>().get(world, hex_container) {
-            descendants.extend(children.iter());
-        }
-        while let Some(entity) = descendants.pop() {
-            if world.get::<EditableText>(entity).is_some() {
-                world.entity_mut(entity).insert(HexColorInput { root });
-                break;
-            }
-            if let Ok(children) = world.query::<&Children>().get(world, entity) {
-                descendants.extend(children.iter());
-            }
+        let Ok(mut entity) = world.get_entity_mut(picker) else {
+            return;
+        };
+        let Some(commit) = entity.take::<ColorCommit>() else {
+            return;
+        };
+        commit.0(world, color, kind);
+        if let Ok(mut entity) = world.get_entity_mut(picker) {
+            entity.insert(commit);
         }
     });
-
-    let detail = if let Some(key) = collapse {
-        let detail = commands
-            .spawn((
-                Node {
-                    display: Display::None,
-                    flex_direction: FlexDirection::Column,
-                    row_gap: px(tokens::SPACING_XS),
-                    width: Val::Percent(100.0),
-                    ..Default::default()
-                },
-                ChildOf(root),
-            ))
-            .id();
-        let remembered = key.clone();
-        commands.queue(move |world: &mut World| {
-            if world.resource::<OpenColorRows>().0.contains(&remembered)
-                && let Some(mut node) = world.get_mut::<Node>(detail)
-            {
-                node.display = Display::Flex;
-            }
-        });
-        commands.entity(swatch).observe(
-            move |click: On<bevy::picking::events::PointerClick>,
-                  mut nodes: Query<&mut Node>,
-                  mut open: ResMut<OpenColorRows>| {
-                if click.button != bevy::picking::pointer::PointerButton::Primary {
-                    return;
-                }
-                let Ok(mut node) = nodes.get_mut(detail) else {
-                    return;
-                };
-                if node.display == Display::None {
-                    node.display = Display::Flex;
-                    open.0.insert(key.clone());
-                } else {
-                    node.display = Display::None;
-                    open.0.remove(&key);
-                }
-            },
-        );
-        detail
-    } else {
-        root
-    };
-
-    // Red/blue plane picker. The plane's fixed channel is green (`z`); its `x`
-    // is red, `y` is blue.
-    commands
-        .spawn_scene(bsn! { @FeathersColorPlane::RedBlue })
-        .insert((
-            ColorPlaneValue(Vec3::new(rgba[0], rgba[2], rgba[1])),
-            ColorSubWidget {
-                root,
-                part: ColorPart::Plane,
-            },
-            ChildOf(detail),
-        ));
-
-    // One slider per channel. `SliderBaseColor` drives the gradient; the
-    // observers keep it and `SliderValue` in sync with `ColorFieldState`.
-    for (part, channel, value) in [
-        (ColorPart::Red, ColorChannel::Red, rgba[0]),
-        (ColorPart::Green, ColorChannel::Green, rgba[1]),
-        (ColorPart::Blue, ColorChannel::Blue, rgba[2]),
-        (ColorPart::Alpha, ColorChannel::Alpha, rgba[3]),
-    ] {
-        commands
-            .spawn_scene(bsn! {
-                @FeathersColorSlider {
-                    @value: {value},
-                    @channel: {channel},
-                }
-            })
-            .insert((
-                SliderBaseColor(Color::Srgba(srgba)),
-                ColorSubWidget { root, part },
-                ChildOf(detail),
-            ));
-    }
-
-    root
 }
-
-/// A colour field a collapsed picker stands for.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct ColorRowKey {
-    pub(crate) entity: Entity,
-    pub(crate) type_path: String,
-    pub(crate) field_path: String,
-}
-
-/// The collapsed colour rows the author opened, kept so a rebuild of the
-/// inspector leaves them open.
-#[derive(Resource, Default)]
-pub(crate) struct OpenColorRows(pub(crate) std::collections::HashSet<ColorRowKey>);
 
 fn spawn_color_field(
     commands: &mut Commands,
@@ -1822,324 +1626,47 @@ fn spawn_color_field(
     depth: usize,
 ) {
     let left_padding = depth as f32 * tokens::SPACING_MD;
-
-    let srgba = color.to_srgba();
-    let rgba = [srgba.red, srgba.green, srgba.blue, srgba.alpha];
-
-    let key = ColorRowKey {
-        entity: source_entity,
-        type_path: type_path.to_string(),
-        field_path: field_path.clone(),
-    };
     let tp = type_path.to_string();
-    let path = field_path;
-
-    let commit = move |world: &mut World, rgba: [f32; 4], is_final: bool| {
-        let new_json = srgba_json(world, rgba);
-        if is_final {
-            crate::commands::field_edit_commit(
+    let path = field_path.clone();
+    let commit = move |world: &mut World, edited: Color, edit: ColorEdit| {
+        let json = {
+            let registry = world.resource::<AppTypeRegistry>().read();
+            color_to_canonical_json(in_space_of(edited, color), &registry)
+        };
+        match edit {
+            ColorEdit::Preview => crate::commands::field_edit_preview(world, &tp, &path, &json),
+            ColorEdit::Commit => crate::commands::field_edit_commit(
                 world,
                 &tp,
                 &path,
-                &new_json,
+                &json,
                 "Set color on multiple entities",
-            );
-        } else {
-            crate::commands::field_edit_preview(world, &tp, &path, &new_json);
+            ),
+            ColorEdit::Restore => crate::commands::field_edit_cancel(world, &tp, &path),
         }
     };
-
-    let root = spawn_color_picker(
-        commands,
-        parent,
-        rgba,
-        label,
-        left_padding,
-        Some(key),
-        commit,
-    );
-
-    // The plane/slider drag observers skip read-only remote proxy targets. Held
-    // as a `ColorCommitSkip` on the root so the shared observers never touch
-    // `FieldBinding`; the hex commit path is unaffected, matching the prior
-    // behavior where only the drag observers guarded on the proxy.
-    commands
-        .entity(root)
-        .insert(ColorCommitSkip(Box::new(move |world: &World| {
-            world
-                .get::<crate::remote_mode::RemoteEntityProxy>(source_entity)
-                .is_some()
-        })));
-}
-
-/// Container framing the color field's hex `FeathersTextInput`. The inner text
-/// entry carries `HexColorInput` and its own commit observers, so the generic
-/// string-field path never handles it. `PendingFieldText` on the container
-/// seeds the initial hex string once the inner entry spawns.
-fn hex_input_scene() -> impl Scene {
-    bsn! {
-        @FeathersTextInputContainer
-        Node { flex_grow: 0.0 }
-        on(seed_string_field)
-        Children [
-            @FeathersTextInput {
-                @visible_width: 10f32,
-                @max_characters: 9usize,
-            }
-            on(hex_input_on_enter_key)
-            on(hex_input_on_focus_lost)
-        ]
-    }
-}
-
-/// Parse the hex string in a color field's hex entry, and on success adopt it
-/// into `ColorFieldState`, repaint the composite, and commit one undo-backed
-/// change. An unparseable string is ignored; the next `sync_color_widgets`
-/// restores the valid text.
-fn commit_hex_input(world: &mut World, hex_entity: Entity, text: String) {
-    let Some(hex) = world.get::<HexColorInput>(hex_entity) else {
-        return;
-    };
-    let root = hex.root;
-
-    let Ok(parsed) = Srgba::hex(text) else {
-        return;
-    };
-    let rgba = [parsed.red, parsed.green, parsed.blue, parsed.alpha];
-
-    if let Some(mut state) = world.get_mut::<ColorFieldState>(root) {
-        state.rgba = rgba;
-    }
-    sync_color_widgets(world, root);
-    commit_color_field(world, root, true);
-}
-
-/// Commit the hex entry when Enter is pressed.
-fn hex_input_on_enter_key(
-    key_input: On<FocusedInput<KeyboardInput>>,
-    q_text: Query<&EditableText>,
-    q_hex: Query<(), With<HexColorInput>>,
-    mut commands: Commands,
-) {
-    if key_input.input.key_code != KeyCode::Enter {
-        return;
-    }
-    let hex_entity = key_input.event_target();
-    if !q_hex.contains(hex_entity) {
-        return;
-    }
-    if let Ok(editable) = q_text.get(hex_entity) {
-        let text = editable.value().to_string();
-        commands.queue(move |world: &mut World| {
-            commit_hex_input(world, hex_entity, text);
-        });
-    }
-}
-
-/// Commit the hex entry when it loses focus.
-fn hex_input_on_focus_lost(
-    focus_lost: On<FocusLost>,
-    q_text: Query<&EditableText>,
-    q_hex: Query<(), With<HexColorInput>>,
-    mut commands: Commands,
-) {
-    let hex_entity = focus_lost.event_target();
-    if !q_hex.contains(hex_entity) {
-        return;
-    }
-    if let Ok(editable) = q_text.get(hex_entity) {
-        let text = editable.value().to_string();
-        commands.queue(move |world: &mut World| {
-            commit_hex_input(world, hex_entity, text);
-        });
-    }
-}
-
-/// Repaint every color sub-widget under `root` from the field's
-/// `ColorFieldState`. Called after an observer mutates a channel so the swatch,
-/// plane, and the other sliders stay consistent within one gesture.
-fn sync_color_widgets(world: &mut World, root: Entity) {
-    let Some(state) = world.get::<ColorFieldState>(root) else {
-        return;
-    };
-    let rgba = state.rgba;
-    let srgba = Srgba::new(rgba[0], rgba[1], rgba[2], rgba[3]);
-    let color = Color::Srgba(srgba);
-
-    let mut widgets: Vec<(Entity, ColorPart)> = Vec::new();
-    let mut query = world.query::<(Entity, &ColorSubWidget)>();
-    for (entity, sub) in query.iter(world) {
-        if sub.root == root {
-            widgets.push((entity, sub.part));
-        }
-    }
-
-    for (entity, part) in widgets {
-        let Ok(mut ent) = world.get_entity_mut(entity) else {
-            continue;
-        };
-        match part {
-            ColorPart::Plane => {
-                // The swatch and the plane both carry `ColorPart::Plane`; only
-                // the plane has a `ColorPlaneValue`, only the swatch a
-                // `ColorSwatchValue`, so the branch that matches updates.
-                if ent.contains::<ColorPlaneValue>() {
-                    ent.insert(ColorPlaneValue(Vec3::new(rgba[0], rgba[2], rgba[1])));
-                }
-                if ent.contains::<ColorSwatchValue>() {
-                    ent.insert(ColorSwatchValue(color));
-                }
-            }
-            ColorPart::Red => {
-                ent.insert((SliderValue(rgba[0]), SliderBaseColor(color)));
-            }
-            ColorPart::Green => {
-                ent.insert((SliderValue(rgba[1]), SliderBaseColor(color)));
-            }
-            ColorPart::Blue => {
-                ent.insert((SliderValue(rgba[2]), SliderBaseColor(color)));
-            }
-            ColorPart::Alpha => {
-                ent.insert((SliderValue(rgba[3]), SliderBaseColor(color)));
-            }
-        }
-    }
-
-    // Mirror the color into the hex entry, unless the user is typing in it.
-    let focused = world.resource::<InputFocus>().get();
-    let mut hex_entity = None;
-    let mut hex_query = world.query::<(Entity, &HexColorInput)>();
-    for (entity, hex) in hex_query.iter(world) {
-        if hex.root == root {
-            hex_entity = Some(entity);
-            break;
-        }
-    }
-    if let Some(hex_entity) = hex_entity
-        && focused != Some(hex_entity)
-        && let Ok(mut editable) = world
-            .query::<&mut EditableText>()
-            .get_mut(world, hex_entity)
-    {
-        editable.queue_edit(TextEdit::SelectAll);
-        editable.queue_edit(TextEdit::Insert(srgba.to_hex().into()));
-    }
-}
-
-/// Commit the current `ColorFieldState` under `root` through the field's
-/// `ColorCommit` callback. A live drag passes `is_final == false`; the final
-/// event passes `true`. The callback decides where the color goes, so this is
-/// binding-agnostic.
-fn commit_color_field(world: &mut World, root: Entity, is_final: bool) {
-    let Some(state) = world.get::<ColorFieldState>(root) else {
-        return;
-    };
-    let rgba = state.rgba;
-
-    let Some(commit) = world.entity_mut(root).take::<ColorCommit>() else {
-        return;
-    };
-    if is_final {
-        world.entity_mut(root).remove::<ColorDragOpen>();
-    } else {
-        world.entity_mut(root).insert(ColorDragOpen);
-    }
-    commit.0(world, rgba, is_final);
-    world.entity_mut(root).insert(commit);
-}
-
-/// On a colour field root while a drag on it has ticked without a release.
-#[derive(Component)]
-pub(crate) struct ColorDragOpen;
-
-/// A press on a colour slider or plane that never becomes a drag sends no
-/// release, nor does a cancelled touch. Once no pointer is held, settle what
-/// such a gesture left as a release.
-pub(crate) fn settle_released_color_drags(
-    pointers: Query<&bevy::picking::pointer::PointerPressState>,
-    open: Query<Entity, With<ColorDragOpen>>,
-    mut commands: Commands,
-) {
-    if open.is_empty()
-        || pointers
-            .iter()
-            .any(bevy::picking::pointer::PointerPressState::is_any_pressed)
-    {
-        return;
-    }
-    for root in &open {
-        commands.queue(move |world: &mut World| commit_color_field(world, root, true));
-    }
-}
-
-/// Write path for the red/blue color plane. Updates the red and blue channels
-/// of the field's `ColorFieldState`, mirrors the color across the composite,
-/// then commits (live while dragging, undo-backed on release).
-pub(crate) fn on_color_plane_change(
-    event: On<ValueChange<Vec2>>,
-    sub_widgets: Query<&ColorSubWidget>,
-    mut commands: Commands,
-) {
-    let Ok(sub) = sub_widgets.get(event.source) else {
-        return;
-    };
-    let root = sub.root;
-    let value = event.value;
-    let is_final = event.is_final;
+    let picker = spawn_color_picker(commands, parent, color, label, left_padding, commit);
+    commands.entity(picker).insert(ColorFieldBinding {
+        source_entity,
+        type_path: type_path.to_string(),
+        field_path,
+    });
     commands.queue(move |world: &mut World| {
-        if color_edit_skipped(world, root) {
-            return;
+        if world
+            .get::<crate::remote_mode::RemoteEntityProxy>(source_entity)
+            .is_some()
+            && let Ok(mut picker) = world.get_entity_mut(picker)
+        {
+            picker.insert(ColorPickerReadOnly);
         }
-        if let Some(mut state) = world.get_mut::<ColorFieldState>(root) {
-            state.rgba[0] = value.x;
-            state.rgba[2] = value.y;
-        }
-        sync_color_widgets(world, root);
-        commit_color_field(world, root, is_final);
     });
 }
 
-/// Write path for the per-channel color sliders. Reads which channel the
-/// slider edits off `ColorSubWidget.part`, updates it, mirrors the composite,
-/// and commits.
-pub(crate) fn on_color_slider_change(
-    event: On<ValueChange<f32>>,
-    sub_widgets: Query<&ColorSubWidget>,
-    mut commands: Commands,
-) {
-    let Ok(sub) = sub_widgets.get(event.source) else {
-        return;
-    };
-    let root = sub.root;
-    let part = sub.part;
-    let channel = match part {
-        ColorPart::Red => 0,
-        ColorPart::Green => 1,
-        ColorPart::Blue => 2,
-        ColorPart::Alpha => 3,
-        // The plane carries `ColorPart::Plane` and never emits `ValueChange<f32>`.
-        ColorPart::Plane => return,
-    };
-    let value = event.value;
-    let is_final = event.is_final;
-    commands.queue(move |world: &mut World| {
-        if color_edit_skipped(world, root) {
-            return;
-        }
-        if let Some(mut state) = world.get_mut::<ColorFieldState>(root) {
-            state.rgba[channel] = value;
-        }
-        sync_color_widgets(world, root);
-        commit_color_field(world, root, is_final);
-    });
-}
-
-/// The picker's sRGBA as canonical reflect JSON (`{"Srgba": {..}}`), which
-/// deserializes into any `Color`-typed field where the raw array does not.
-fn srgba_json(world: &World, rgba: [f32; 4]) -> serde_json::Value {
-    let srgba = Srgba::new(rgba[0], rgba[1], rgba[2], rgba[3]);
-    let registry = world.resource::<AppTypeRegistry>().read();
-    color_to_canonical_json(Color::Srgba(srgba), &registry)
+/// The type path and field path a color picker in the inspector edits.
+pub(crate) fn color_field_edited_by(world: &World, picker: Entity) -> Option<(&str, &str)> {
+    world
+        .get::<ColorFieldBinding>(picker)
+        .map(|binding| (binding.type_path.as_str(), binding.field_path.as_str()))
 }
 
 /// The same number field in the shared label-left row shape, for cards that lay
@@ -2241,7 +1768,7 @@ fn spawn_numeric_input(
     type_path: &str,
     is_integer: bool,
 ) {
-    let mut field = commands.spawn_scene(bsn! { @ScrubNumberInput });
+    let mut field = commands.spawn_scene(bsn! { @FeathersNumberInput });
     field.insert((
         FieldBinding {
             source_entity,
@@ -2254,13 +1781,14 @@ fn spawn_numeric_input(
     // `CollisionLayers::filters` would round through `f32` on commit.
     if is_integer {
         field.insert((
-            ScrubNumberInputValue::I64(value as i64),
+            NumericValue::I64(value as i64),
             NumberInputStep(1.0),
+            whole_numbers(),
         ));
     } else {
         field.insert((
-            ScrubNumberInputValue::F64(round_numeric_display(value)),
-            NumberInputPrecision(NUMERIC_DISPLAY_PRECISION),
+            NumericValue::F64(round_numeric_display(value)),
+            decimal_places(NUMERIC_DISPLAY_PRECISION),
         ));
     }
 }
@@ -2754,7 +2282,7 @@ pub(crate) fn format_partial_reflect_value(value: &dyn PartialReflect) -> String
 /// Handle `ValueChange<String>` for inspector string fields. The committed
 /// text is stored as a JSON string, The event fires on the text entry, so the field
 /// binding is found by walking up to its container. Numeric and
-/// vector-component fields go through `ScrubNumberInput` and its
+/// vector-component fields go through `FeathersNumberInput` and its
 /// `on_numeric_value_change_*` observers instead.
 pub(crate) fn on_text_edit_commit(
     event: On<ValueChange<String>>,
@@ -2830,15 +2358,15 @@ fn apply_field_value_live(
 }
 
 /// Write path for float drag-scrub fields. The widget emits
-/// `ValueChange<f64>` on every drag tick with `is_final == false`, and once
-/// on drag-end, Enter, or blur with `is_final == true`, but never
-/// self-updates its value. This re-inserts `ScrubNumberInputValue` to move
-/// the display, applies live to the ECS each tick, and pushes the
-/// undo-backed `SetBsnField` only on the final event, giving one undo entry
-/// per drag.
+/// `ValueChange<f64>` on every drag tick and on drag end, Enter and blur, but
+/// never self-updates its value. This re-inserts `NumericValue` to move the
+/// display, applies live to the ECS each tick, and pushes the undo-backed
+/// `SetBsnField` only for what [`NumberEdits`] reads as a commit, giving one
+/// undo entry per drag.
 pub(crate) fn on_numeric_value_change_f64(
     event: On<ValueChange<f64>>,
     bindings: Query<(&FieldBinding, Has<LengthField>)>,
+    edits: NumberEdits,
     mut commands: Commands,
     remote_proxies: Query<(), With<crate::remote_mode::RemoteEntityProxy>>,
 ) {
@@ -2853,13 +2381,15 @@ pub(crate) fn on_numeric_value_change_f64(
     let tp = binding.type_path.clone();
     let path = binding.field_path.clone();
     let value = event.value;
-    let is_final = event.is_final;
+    let is_final = match edits.read(source, value, event.is_final) {
+        NumberEdit::Preview => false,
+        NumberEdit::Commit => true,
+        NumberEdit::Ignore => return,
+    };
 
     // The widget does not self-update its value; re-insert it so the field
     // tracks the drag.
-    commands
-        .entity(source)
-        .insert(ScrubNumberInputValue::F64(value));
+    commands.entity(source).insert(NumericValue::F64(value));
 
     commands.queue(move |world: &mut World| {
         let stored = if length {
@@ -2880,7 +2410,7 @@ pub(crate) fn on_numeric_value_change_f64(
 /// the project's length unit, and show its value in that unit.
 pub(crate) fn mark_length_fields(
     add: On<Add<FieldBinding>>,
-    bindings: Query<&FieldBinding, With<ScrubNumberInputValue>>,
+    bindings: Query<&FieldBinding, With<NumericValue>>,
     mut commands: Commands,
 ) {
     let field = add.event_target();
@@ -2904,9 +2434,7 @@ pub(crate) fn mark_length_fields(
         if scale != 1.0
             && let Ok(mut field) = world.get_entity_mut(field)
         {
-            field.insert(ScrubNumberInputValue::F64(round_numeric_display(
-                stored * scale,
-            )));
+            field.insert(NumericValue::F64(round_numeric_display(stored * scale)));
         }
     });
 }
@@ -2933,6 +2461,7 @@ fn stored_f64(world: &World, entity: Entity, type_path: &str, field_path: &str) 
 pub(crate) fn on_numeric_value_change_i64(
     event: On<ValueChange<i64>>,
     bindings: Query<&FieldBinding>,
+    edits: NumberEdits,
     mut commands: Commands,
     remote_proxies: Query<(), With<crate::remote_mode::RemoteEntityProxy>>,
 ) {
@@ -2947,13 +2476,15 @@ pub(crate) fn on_numeric_value_change_i64(
     let tp = binding.type_path.clone();
     let path = binding.field_path.clone();
     let value = event.value;
-    let is_final = event.is_final;
+    let is_final = match edits.read(source, value as f64, event.is_final) {
+        NumberEdit::Preview => false,
+        NumberEdit::Commit => true,
+        NumberEdit::Ignore => return,
+    };
 
     // The widget does not self-update its value; re-insert it so the field
     // tracks the drag.
-    commands
-        .entity(source)
-        .insert(ScrubNumberInputValue::I64(value));
+    commands.entity(source).insert(NumericValue::I64(value));
 
     let value_str = format!("{value}");
     commands.queue(move |world: &mut World| {
@@ -3057,19 +2588,19 @@ pub(crate) fn refresh_inspector_fields(
     let type_registry = world.resource::<AppTypeRegistry>().clone();
     let registry = type_registry.read();
 
-    // Collect drag-scrub binding info: the `ScrubNumberInput` root entity and
+    // Collect drag-scrub binding info: the `FeathersNumberInput` root entity and
     // its current value. This covers scalar numeric fields and the per-axis
-    // vector component inputs (both carry `ScrubNumberInput` + `FieldBinding`).
+    // vector component inputs (both carry `FeathersNumberInput` + `FieldBinding`).
     // Refresh re-inserts the value when the reflected ECS value diverges, as
     // after an undo/redo, gizmo edit, or external edit.
     let length_scale = f64::from(crate::world_units::length_scale(world, primary));
-    let mut scrub_lookups: Vec<(Entity, String, String, ScrubNumberInputValue, f64)> = Vec::new();
+    let mut scrub_lookups: Vec<(Entity, String, String, NumericValue, f64)> = Vec::new();
     let mut scrub_query = world.query_filtered::<(
         Entity,
         &FieldBinding,
-        &ScrubNumberInputValue,
+        &NumericValue,
         Has<LengthField>,
-    ), With<ScrubNumberInput>>();
+    ), With<FeathersNumberInput>>();
     for (entity, binding, value, length) in scrub_query.iter(world) {
         if binding.source_entity == primary {
             scrub_lookups.push((
@@ -3139,11 +2670,33 @@ pub(crate) fn refresh_inspector_fields(
         text_lookups.push((text_entity, type_path, field_path, shown));
     }
 
-    if scrub_lookups.is_empty() && bool_lookups.is_empty() && text_lookups.is_empty() {
+    let mut color_query = world.query::<(
+        Entity,
+        &ColorFieldBinding,
+        &bevy::feathers::controls::ColorInputValue,
+    )>();
+    let color_lookups: Vec<(Entity, String, String, Color)> = color_query
+        .iter(world)
+        .filter(|(_, binding, _)| binding.source_entity == primary)
+        .map(|(picker, binding, shown)| {
+            (
+                picker,
+                binding.type_path.clone(),
+                binding.field_path.clone(),
+                shown.0,
+            )
+        })
+        .collect();
+
+    if scrub_lookups.is_empty()
+        && bool_lookups.is_empty()
+        && text_lookups.is_empty()
+        && color_lookups.is_empty()
+    {
         return;
     }
 
-    let mut scrub_updates: Vec<(Entity, ScrubNumberInputValue)> = Vec::new();
+    let mut scrub_updates: Vec<(Entity, NumericValue)> = Vec::new();
     let mut bool_updates: Vec<(Entity, bool)> = Vec::new();
     let Ok(entity_ref) = world.get_entity(primary) else {
         return;
@@ -3169,14 +2722,13 @@ pub(crate) fn refresh_inspector_fields(
         // exactly; everything else is treated as `F64` and compared with the
         // display epsilon.
         let update = match current {
-            ScrubNumberInputValue::I64(cur) => {
+            NumericValue::I64(cur) => {
                 let new_i = value.round() as i64;
-                (new_i != *cur).then_some(ScrubNumberInputValue::I64(new_i))
+                (new_i != *cur).then_some(NumericValue::I64(new_i))
             }
             _ => {
                 let new_f = round_numeric_display(value);
-                ((new_f - scrub_value_as_f64(current)).abs() > 0.005)
-                    .then_some(ScrubNumberInputValue::F64(new_f))
+                ((new_f - current.as_f64()).abs() > 0.005).then_some(NumericValue::F64(new_f))
             }
         };
         if let Some(update) = update {
@@ -3223,7 +2775,31 @@ pub(crate) fn refresh_inspector_fields(
         }
     }
 
+    let mut color_updates: Vec<(Entity, Color)> = Vec::new();
+    for (picker, comp_type_path, field_path, shown) in &color_lookups {
+        let Some(registration) = registry.get_with_type_path(comp_type_path) else {
+            continue;
+        };
+        let Some(reflected) = inspected_value(world, entity_ref, registration, &registry) else {
+            continue;
+        };
+        let Some(field) =
+            crate::commands::read_field_path(reflected.as_partial_reflect(), field_path)
+        else {
+            continue;
+        };
+        if let Some(&color) = field.try_downcast_ref::<Color>()
+            && color != *shown
+        {
+            color_updates.push((*picker, color));
+        }
+    }
+
     drop(registry);
+
+    for (picker, color) in color_updates {
+        jackdaw_feathers::color_picker::show_color(world, picker, color);
+    }
 
     let input_focus = world.resource::<InputFocus>().get();
 
@@ -3240,7 +2816,7 @@ pub(crate) fn refresh_inspector_fields(
         world.entity_mut(entity).insert(ShownFieldText(text));
     }
 
-    // Apply drag-scrub updates by re-inserting `ScrubNumberInputValue`; the
+    // Apply drag-scrub updates by re-inserting `NumericValue`; the
     // widget's own insert observer repaints the text. Skip while the user is
     // mid-scrub or typing in the field so the refresh never clobbers an
     // in-progress edit.

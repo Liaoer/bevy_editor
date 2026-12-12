@@ -1,6 +1,7 @@
 //! Builds a project as its own cargo binary. The project is a normal Bevy
 //! app, so `cargo build` in the project root is the whole build.
 
+use std::ffi::{OsStr, OsString};
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -11,7 +12,8 @@ use std::time::{Duration, Instant};
 use jackdaw_env::process::StderrCapture;
 use jackdaw_env::user_toolchain_command;
 use jackdaw_schema::{
-    PROJECT_CRATES_ENV, ProjectSchema, SCHEMA_FLAG, parse_from_stdout, write_schema,
+    PROJECT_CRATES_ENV, ProjectSchema, SCHEMA_FLAG, SCHEMA_KEEP_RENDERER_ENV, parse_from_stdout,
+    write_schema,
 };
 
 use crate::build::{BuildEvent, ProjectBuildError, parse_build_line};
@@ -182,6 +184,11 @@ pub fn build_project_binary_cancellable(
             Ok(None) => {}
             Err(error) => report(BuildEvent::Log(format!("warning: {error}"))),
         }
+        match crate::windows_crate::align_project(&spec.project_root) {
+            Ok(Some(aligned)) => report(BuildEvent::Log(aligned)),
+            Ok(None) => {}
+            Err(error) => report(BuildEvent::Log(format!("warning: {error}"))),
+        }
     }
 
     let mut command = game_build_command(
@@ -203,7 +210,16 @@ pub fn build_project_binary_cancellable(
     // Ask the freshly built game for its types: a throwaway run that prints and
     // exits. A failure here is not fatal, and the editor keeps its prior schema.
     let schema = match run_binary_extractor(&binary, spec) {
-        Ok(schema) => Some(schema),
+        Ok((schema, panic)) => {
+            if let Some(panic) = panic {
+                let message = format!(
+                    "project schema is incomplete, the game panicked while reporting its types: {panic}"
+                );
+                tracing::warn!("{message}");
+                report(BuildEvent::Log(message));
+            }
+            Some(schema)
+        }
         Err(err) => {
             tracing::warn!("project schema extraction skipped: {err}");
             report(BuildEvent::Log(format!(
@@ -504,34 +520,130 @@ fn extractor_timeout() -> Duration {
     extractor_timeout_from(std::env::var(EXTRACTOR_TIMEOUT_VAR).ok().as_deref())
 }
 
+/// What a failed extractor run said, without the game's startup log: the
+/// panic if there was one, else the last lines of stderr. A missing GPU or
+/// display gets a pointer to the fix.
+fn extractor_failure_summary(stderr: &str) -> String {
+    const PANIC_LINES: usize = 8;
+    let lines: Vec<&str> = stderr
+        .lines()
+        .map(str::trim_end)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return "it printed nothing".to_string();
+    }
+    let mut kept: Vec<&str> = match lines.iter().position(|line| line.contains("panicked at")) {
+        Some(start) => lines[start..]
+            .iter()
+            .take_while(|line| {
+                !line.starts_with("note: run with") && !line.starts_with("stack backtrace:")
+            })
+            .copied()
+            .collect(),
+        None => lines[lines.len().saturating_sub(5)..].to_vec(),
+    };
+    let cut = kept.len() > PANIC_LINES;
+    kept.truncate(PANIC_LINES);
+    let mut summary = kept.join("\n");
+    if cut {
+        summary.push_str("\n...");
+    }
+    let needs_gpu_or_display = ["Unable to find a GPU", "EventLoop", "event loop"]
+        .iter()
+        .any(|needle| summary.contains(needle));
+    if needs_gpu_or_display {
+        summary.push_str(
+            "\nA game reports its types without a window or a GPU when its plugin group goes \
+             through `jackdaw_runtime::maybe_windowless` and `RenderPlugin` is not set again \
+             after that.",
+        );
+    }
+    summary
+}
+
+/// A schema, and the panic the game hit on the way when the schema is only
+/// what its link-time inventory holds.
+type Extracted = (ProjectSchema, Option<String>);
+
 /// Ask a built project binary for its schema.
 ///
 /// The binary is the same artifact Play runs; the flag makes it report and exit
 /// before it opens a window. `cwd` is the project root so the game resolves
 /// assets as it would when played.
 ///
-/// The run is under a deadline, because the extractor answers from inside the
+/// The game is first asked without a renderer. If that run fails or panics,
+/// it is asked again with the renderer it would play with, for a game whose
+/// plugins need one to build.
+///
+/// Each run is under a deadline, because the extractor answers from inside the
 /// game's own `App` build and a project whose plugins block would otherwise hang
 /// the editor's build. A kill becomes an ordinary extractor failure.
-fn run_binary_extractor(binary: &Path, spec: &ShimSpec) -> Result<ProjectSchema, String> {
+fn run_binary_extractor(binary: &Path, spec: &ShimSpec) -> Result<Extracted, String> {
     if !binary.is_file() {
         return Err(format!("game binary not found at {}", binary.display()));
     }
     let project_crates =
         crate::cargo_meta::project_crates(&spec.project_root, &spec.package_name, &spec.crate_name);
-    let child = extractor_command(binary, spec, &project_crates)
-        .spawn()
-        .map_err(|e| format!("spawn extractor: {e}"))?;
-    let output = wait_with_deadline(child, extractor_timeout())?;
+    let run = |renderer: Renderer| {
+        let mut command = extractor_command(binary, spec, &project_crates);
+        if renderer == Renderer::Kept {
+            command.env(SCHEMA_KEEP_RENDERER_ENV, "1");
+        }
+        let child = command
+            .spawn()
+            .map_err(|e| format!("spawn extractor: {e}"))?;
+        let output = wait_with_deadline(child, extractor_timeout())?;
+        let mut extracted = read_extractor_output(&output)?;
+        extracted.0.project_crates.clone_from(&project_crates);
+        Ok(extracted)
+    };
+    better_extraction(run(Renderer::Off), || run(Renderer::Kept))
+}
+
+/// Whether the extractor run leaves the game's renderer as the game set it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Renderer {
+    Off,
+    Kept,
+}
+
+/// The first run if it was whole, else whichever of the two got further: a
+/// whole second run, then a schema from either, then the first failure.
+fn better_extraction(
+    first: Result<Extracted, String>,
+    second: impl FnOnce() -> Result<Extracted, String>,
+) -> Result<Extracted, String> {
+    if matches!(first, Ok((_, None))) {
+        return first;
+    }
+    let second = second();
+    if matches!(second, Ok((_, None))) {
+        return second;
+    }
+    if first.is_err() && second.is_ok() {
+        second
+    } else {
+        first
+    }
+}
+
+/// The schema one extractor run printed, with the panic it recovered from if
+/// it did.
+fn read_extractor_output(output: &Output) -> Result<Extracted, String> {
+    let stderr = String::from_utf8_lossy(&output.stderr);
     if !output.status.success() {
         return Err(format!(
-            "extractor failed: {}",
-            String::from_utf8_lossy(&output.stderr)
+            "extractor failed ({}): {}",
+            output.status,
+            extractor_failure_summary(&stderr)
         ));
     }
-    let mut schema = parse_from_stdout(&output.stdout)?;
-    schema.project_crates = project_crates;
-    Ok(schema)
+    let schema = parse_from_stdout(&output.stdout)?;
+    let panic = stderr
+        .contains("panicked at")
+        .then(|| extractor_failure_summary(&stderr));
+    Ok((schema, panic))
 }
 
 fn extractor_command(binary: &Path, spec: &ShimSpec, project_crates: &[String]) -> Command {
@@ -628,8 +740,12 @@ const HOST_BUILD_VARS: &[&str] = &[
     "CARGO_BIN_NAME",
     "CARGO_PRIMARY_PACKAGE",
     "CARGO_TARGET_TMPDIR",
-    // Set by `cargo run` for the process it launches; inheriting them would put
-    // the editor's dependency libraries on the project's search path.
+];
+
+/// Library search paths. `cargo run` puts the editor's own build directories
+/// on them for the process it launches, and the user's shell may hold entries
+/// a game needs to find system libraries.
+const LIBRARY_PATH_VARS: &[&str] = &[
     "LD_LIBRARY_PATH",
     "DYLD_LIBRARY_PATH",
     "DYLD_FALLBACK_LIBRARY_PATH",
@@ -647,7 +763,8 @@ const HOST_BUILD_PREFIXES: &[&str] = &["CARGO_PKG_", "CARGO_CFG_", "CARGO_FEATUR
 /// builds.
 ///
 /// `CARGO_HOME`, `RUSTUP_HOME` and `PATH` are deliberately kept: they locate the
-/// toolchain and the shared package cache.
+/// toolchain and the shared package cache. The library search paths are kept
+/// too, less the entries inside the editor's own cargo target directory.
 pub fn detach_from_host_build(command: &mut Command) {
     detach_host_build_vars(command, false);
 }
@@ -667,6 +784,58 @@ fn detach_host_build_vars(command: &mut Command, inherit_target: bool) {
             command.env_remove(&key);
         }
     }
+    for variable in LIBRARY_PATH_VARS {
+        match inherited_search_path(variable) {
+            Some(path) => command.env(variable, path),
+            None => command.env_remove(variable),
+        };
+    }
+}
+
+/// The value of a search path variable a build or a game should start from.
+///
+/// For the library path variables this is what the editor was started with,
+/// less the entries inside the editor's own cargo target directory.
+fn inherited_search_path(variable: &str) -> Option<OsString> {
+    let inherited = std::env::var_os(variable)?;
+    if !LIBRARY_PATH_VARS.contains(&variable) {
+        return Some(inherited);
+    }
+    let editor_target = std::env::current_exe()
+        .ok()
+        .and_then(|exe| cargo_target_dir_of(&exe));
+    without_entries_under(&inherited, editor_target.as_deref())
+}
+
+/// The cargo target directory `exe` was built into, when it sits in one.
+fn cargo_target_dir_of(exe: &Path) -> Option<PathBuf> {
+    exe.ancestors()
+        .skip(1)
+        .find(|dir| dir.join(".rustc_info.json").is_file())
+        .map(Path::to_path_buf)
+}
+
+/// `search_path` without the entries inside `excluded`, or `None` when nothing
+/// is left. Entries are compared with symlinks resolved, and an empty entry,
+/// which the loader reads as the working directory, is kept.
+fn without_entries_under(search_path: &OsStr, excluded: Option<&Path>) -> Option<OsString> {
+    let excluded = excluded.map(|dir| dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf()));
+    let kept: Vec<PathBuf> = std::env::split_paths(search_path)
+        .filter(|entry| {
+            let Some(excluded) = &excluded else {
+                return true;
+            };
+            if entry.as_os_str().is_empty() {
+                return true;
+            }
+            let resolved = entry.canonicalize().unwrap_or_else(|_| entry.clone());
+            !resolved.starts_with(excluded)
+        })
+        .collect();
+    if kept.is_empty() {
+        return None;
+    }
+    std::env::join_paths(kept).ok()
 }
 
 /// Whether a variable describes this process's build rather than the
@@ -681,13 +850,21 @@ fn is_host_build_var(name: &str) -> bool {
 /// Prepare a command that runs a built game: Play, and the schema extractor.
 ///
 /// Keeps it from opening a console window of its own, detaches it from the
-/// editor's build environment, then puts the build's `deps/`
-/// on the dynamic library search path. One function rather than two calls at
-/// each site, because the detach clears the library-path variables.
+/// editor's build environment, then puts the directory holding the binary
+/// on the dynamic library search path.
 pub fn prepare_game_command(command: &mut Command, binary: &Path) {
     jackdaw_env::without_console_window(command);
     detach_from_host_build(command);
     apply_dynamic_library_path(command, binary);
+}
+
+/// `inherited` with `first` ahead of it.
+fn search_path_after(first: PathBuf, inherited: Option<OsString>) -> Option<OsString> {
+    let mut paths = vec![first];
+    if let Some(inherited) = &inherited {
+        paths.extend(std::env::split_paths(inherited));
+    }
+    std::env::join_paths(paths).ok()
 }
 
 /// The environment variable holding the dynamic library search path.
@@ -701,25 +878,21 @@ fn dynamic_library_path_var() -> &'static str {
     }
 }
 
-/// Put the build's `deps/` directory on the dynamic library search path for
+/// Put the directory holding `binary` on the dynamic library search path for
 /// `command`.
 ///
 /// `cargo run` does this before launching a binary, and a game built with
-/// `bevy/dynamic_linking` does not start without it: the bevy dll it needs sits
-/// in `deps/`, not beside the executable.
+/// `bevy/dynamic_linking` does not start without it: cargo places the bevy
+/// dylib beside the executable, and only Windows searches there by default.
 fn apply_dynamic_library_path(command: &mut Command, binary: &Path) {
-    let Some(deps) = binary.parent().map(|dir| dir.join("deps")) else {
+    let Some(dir) = binary.parent() else {
         return;
     };
-    if !deps.is_dir() {
+    if !dir.is_dir() {
         return;
     }
     let variable = dynamic_library_path_var();
-    let mut paths = vec![deps];
-    if let Some(existing) = std::env::var_os(variable) {
-        paths.extend(std::env::split_paths(&existing));
-    }
-    if let Ok(joined) = std::env::join_paths(paths) {
+    if let Some(joined) = search_path_after(dir.to_path_buf(), inherited_search_path(variable)) {
         command.env(variable, joined);
     }
 }
@@ -810,7 +983,185 @@ mod tests {
         assert!(is_host_build_var("CARGO_TARGET_DIR"));
         assert!(is_host_build_var("CARGO_PKG_VERSION"));
         assert!(is_host_build_var("CARGO_FEATURE_DEFAULT"));
-        assert!(is_host_build_var("LD_LIBRARY_PATH"));
+    }
+
+    #[test]
+    fn a_library_path_keeps_the_users_entries_and_drops_the_editors_build() {
+        let target = Path::new("/work/jackdaw/target");
+        let inherited = std::env::join_paths([
+            Path::new("/work/jackdaw/target/debug/deps"),
+            Path::new("/nix/store/vulkan-loader/lib"),
+            Path::new("/work/jackdaw/target/debug"),
+            Path::new("/run/opengl-driver/lib"),
+        ])
+        .unwrap();
+        let kept = without_entries_under(&inherited, Some(target)).unwrap();
+        assert_eq!(
+            std::env::split_paths(&kept).collect::<Vec<_>>(),
+            [
+                PathBuf::from("/nix/store/vulkan-loader/lib"),
+                PathBuf::from("/run/opengl-driver/lib"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_library_path_is_kept_whole_for_an_installed_editor() {
+        let inherited = std::env::join_paths([
+            Path::new("/nix/store/vulkan-loader/lib"),
+            Path::new("/run/opengl-driver/lib"),
+        ])
+        .unwrap();
+        assert_eq!(
+            without_entries_under(&inherited, None).as_deref(),
+            Some(inherited.as_os_str())
+        );
+    }
+
+    #[test]
+    fn a_library_path_holding_only_the_editors_build_is_left_unset() {
+        let inherited =
+            std::env::join_paths([Path::new("/work/jackdaw/target/debug/deps")]).unwrap();
+        assert_eq!(
+            without_entries_under(&inherited, Some(Path::new("/work/jackdaw/target"))),
+            None
+        );
+    }
+
+    #[test]
+    fn an_editor_built_by_cargo_knows_its_target_directory() {
+        let target = tempfile::tempdir().unwrap();
+        std::fs::write(target.path().join(".rustc_info.json"), "{}").unwrap();
+        let exe = target.path().join("debug").join("jackdaw");
+        assert_eq!(cargo_target_dir_of(&exe).as_deref(), Some(target.path()));
+
+        let installed = tempfile::tempdir().unwrap();
+        assert_eq!(
+            cargo_target_dir_of(&installed.path().join("bin").join("jd")),
+            None
+        );
+    }
+
+    #[test]
+    fn a_library_path_keeps_an_entry_for_the_working_directory() {
+        let inherited = OsString::from("/nix/store/vulkan-loader/lib:");
+        if cfg!(windows) {
+            return;
+        }
+        assert_eq!(
+            without_entries_under(&inherited, Some(Path::new("/work/jackdaw/target"))),
+            Some(inherited)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_editor_build_reached_through_a_symlink_is_still_dropped() {
+        let home = tempfile::tempdir().unwrap();
+        let target = home.path().join("real-target");
+        std::fs::create_dir_all(target.join("debug/deps")).unwrap();
+        let link = home.path().join("tgt");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let inherited =
+            std::env::join_paths([link.join("debug/deps"), PathBuf::from("/usr/lib")]).unwrap();
+        let kept = without_entries_under(&inherited, Some(&target)).unwrap();
+        assert_eq!(
+            std::env::split_paths(&kept).collect::<Vec<_>>(),
+            [PathBuf::from("/usr/lib")]
+        );
+    }
+
+    #[test]
+    fn a_games_own_libraries_come_before_the_inherited_ones() {
+        let inherited = std::env::join_paths([Path::new("/usr/lib")]).unwrap();
+        let joined = search_path_after(PathBuf::from("/game/debug"), Some(inherited)).unwrap();
+        assert_eq!(
+            std::env::split_paths(&joined).collect::<Vec<_>>(),
+            [PathBuf::from("/game/debug"), PathBuf::from("/usr/lib")]
+        );
+        let alone = search_path_after(PathBuf::from("/game/debug"), None).unwrap();
+        assert_eq!(alone, OsString::from("/game/debug"));
+    }
+
+    #[test]
+    fn a_failed_extractor_reports_its_panic_without_the_startup_log() {
+        let stderr = "2026-11-24T20:46:11Z  INFO bevy_diagnostic: SystemInfo { os: \"Linux\" }\n\
+            2026-11-24T20:46:11Z  WARN bevy_asset::io::source: Skip creating file watcher\n\
+            \n\
+            thread 'main' (870407) panicked at bevy_render/src/renderer/mod.rs:308:36:\n\
+            Unable to find a GPU! Make sure you have installed required drivers!\n\
+            note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n";
+        let summary = extractor_failure_summary(stderr);
+        assert!(summary.starts_with("thread 'main' (870407) panicked at"));
+        assert!(summary.contains("Unable to find a GPU"));
+        assert!(!summary.contains("SystemInfo"));
+        assert!(!summary.contains("RUST_BACKTRACE"));
+        assert!(summary.contains("jackdaw_runtime::maybe_windowless"));
+    }
+
+    #[test]
+    fn a_failed_extractor_without_a_panic_reports_its_last_lines() {
+        let stderr = "one\ntwo\nthree\nfour\nfive\nsix\nerror: schema extraction failed\n";
+        let summary = extractor_failure_summary(stderr);
+        assert_eq!(
+            summary,
+            "three\nfour\nfive\nsix\nerror: schema extraction failed"
+        );
+        assert!(!summary.contains("maybe_windowless"));
+    }
+
+    #[test]
+    fn a_failed_extractor_that_printed_nothing_says_so() {
+        assert_eq!(extractor_failure_summary("\n"), "it printed nothing");
+    }
+
+    #[test]
+    fn a_long_panic_is_cut_with_a_mark_and_stops_at_the_backtrace() {
+        let long: String = (0..12).map(|n| format!("line {n}\n")).collect();
+        let summary =
+            extractor_failure_summary(&format!("thread 'main' panicked at x.rs:1:1:\n{long}"));
+        assert_eq!(summary.lines().count(), 9);
+        assert!(summary.ends_with("..."));
+
+        let traced = "thread 'main' panicked at x.rs:1:1:\nboom\nstack backtrace:\n   0: frame\n";
+        assert_eq!(
+            extractor_failure_summary(traced),
+            "thread 'main' panicked at x.rs:1:1:\nboom"
+        );
+    }
+
+    fn whole() -> Result<Extracted, String> {
+        Ok((ProjectSchema::default(), None))
+    }
+
+    fn partial(panic: &str) -> Result<Extracted, String> {
+        Ok((ProjectSchema::default(), Some(panic.to_string())))
+    }
+
+    #[test]
+    fn a_whole_answer_without_a_renderer_is_not_asked_again() {
+        let answer = better_extraction(whole(), || panic!("asked twice"));
+        assert!(matches!(answer, Ok((_, None))));
+    }
+
+    #[test]
+    fn a_game_that_needs_its_renderer_is_asked_again_with_it() {
+        let after_panic = better_extraction(partial("no render app"), whole);
+        assert!(matches!(after_panic, Ok((_, None))));
+        let after_failure = better_extraction(Err("died".to_string()), whole);
+        assert!(matches!(after_failure, Ok((_, None))));
+    }
+
+    #[test]
+    fn a_partial_answer_is_kept_with_its_panic_when_the_renderer_does_not_help() {
+        let answer = better_extraction(partial("no render app"), || Err("no gpu".to_string()));
+        assert_eq!(answer.unwrap().1.as_deref(), Some("no render app"));
+    }
+
+    #[test]
+    fn two_failures_report_the_first() {
+        let answer = better_extraction(Err("first".to_string()), || Err("second".to_string()));
+        assert_eq!(answer.unwrap_err(), "first");
     }
 
     #[test]
