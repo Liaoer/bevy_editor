@@ -4330,7 +4330,6 @@ dependencies = [
  "bevy",
  "dirs",
  "jackdaw_api_macros",
- "jackdaw_bsn",
  "jackdaw_commands",
  "jackdaw_env",
  "jackdaw_input",
@@ -4373,18 +4372,6 @@ dependencies = [
  "smol_str",
  "tempfile",
  "thiserror 2.0.20",
-]
-
-[[package]]
-name = "jackdaw_builder"
-version = "0.21.0-dev"
-dependencies = [
- "bevy",
- "jackdaw_api",
- "jackdaw_env",
- "jackdaw_geometry",
- "serde_json",
- "tempfile",
 ]
 
 [[package]]
@@ -4577,7 +4564,6 @@ dependencies = [
  "jackdaw_api",
  "jackdaw_api_internal",
  "jackdaw_bsn",
- "jackdaw_builder",
  "jackdaw_commands",
  "jackdaw_editor_core",
  "jackdaw_feathers",

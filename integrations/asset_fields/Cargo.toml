@@ -8,5 +8,5 @@ publish = false
 
 [dependencies]
 bevy = { git = "https://github.com/bevyengine/bevy", branch = "main", default-features = false, features = ["bevy_ui"] }
-jackdaw_api = { path = "../../crates/jackdaw_api" }
+jackdaw_extension = { path = "../../crates/jackdaw_extension" }
 jackdaw_feathers = { path = "../../crates/jackdaw_feathers" }

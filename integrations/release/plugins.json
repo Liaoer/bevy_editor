@@ -1,0 +1,13 @@
+[
+  "bevy_ability/editor/jackdaw",
+  "bevy_inventory/editor/jackdaw",
+  "bevy_tutorials/editor/jackdaw",
+  "bevy_weather/editor/jackdaw",
+  "bevy_toon/editor/jackdaw",
+  "townscaper_grid_bevy/editor/jackdaw",
+  "ShanHaiWu/crates/shanhaiwu_building/editor/jackdaw",
+  "ShanHaiWu/crates/shanhaiwu_render/editor/jackdaw",
+  "bevy_toon/editor/jackdaw_asp",
+  "bevy_cinemachine/editor/jackdaw_cinemachine/native",
+  "bevy_builder/editor/jackdaw_builder"
+]

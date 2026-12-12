@@ -519,8 +519,7 @@ fn try_load(app: &mut App, path: &Path) -> Result<String, LoadError> {
 /// the `Library` handle is moved into [`LoadedDylibs`] so the entry
 /// point stays valid for the rest of the app's life.
 ///
-/// An extension with a startup App plugin cannot replace its scheduled systems
-/// by re-registering windows, even when the plugin name is unchanged. It is not
+/// An extension whose App plugin differs from the one added at launch is not
 /// activated: a copy already running stays as it is, a new one is listed in
 /// the catalog, and [`LoadError::RestartRequired`] is returned.
 ///
@@ -531,7 +530,7 @@ pub fn load_from_path(world: &mut World, path: &Path) -> Result<String, LoadErro
 
     let mut app_plugins =
         world.get_resource_or_init::<jackdaw_api_internal::lifecycle::ExtensionAppPlugins>();
-    if app_plugins.plugin_of(&id).is_some() || !app_plugins.can_activate(ext.as_ref()) {
+    if !app_plugins.can_activate(ext.as_ref()) {
         app_plugins.require_restart(id.clone(), true);
         if !world
             .resource::<jackdaw_api_internal::ExtensionCatalog>()

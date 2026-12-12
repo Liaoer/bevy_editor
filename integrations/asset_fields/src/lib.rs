@@ -1,5 +1,5 @@
 use bevy::{prelude::*, ui_widgets::observe};
-use jackdaw_api::{
+use jackdaw_extension::{
     document::{SceneFilePath, write_atomic},
     prelude::*,
 };

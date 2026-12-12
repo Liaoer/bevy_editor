@@ -1,0 +1,14 @@
+[package]
+name = "jackdaw_extension_support"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+bevy = { git = "https://github.com/bevyengine/bevy", branch = "main", default-features = false }
+jackdaw_extension = { path = "../../crates/jackdaw_extension" }
+jackdaw_commands = { path = "../../crates/jackdaw_commands" }
+jackdaw_bsn = { path = "../../crates/jackdaw_bsn" }
+
+[workspace]

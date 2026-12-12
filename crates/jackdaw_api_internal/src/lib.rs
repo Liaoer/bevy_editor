@@ -190,9 +190,8 @@ pub trait JackdawExtension: Send + Sync + 'static {
     /// extensions enabled at launch, before [`Self::register`] runs.
     /// Plugins cannot be removed, so enabling such an extension later, or
     /// loading a build whose plugin has a different [`Plugin::name`], asks
-    /// for a restart instead of activating it. Re-enabling a registered
-    /// constructor can reuse its startup plugin. Replacing its DLL requires
-    /// restarting even if the plugin name is unchanged.
+    /// for a restart instead of activating it. A reload whose plugin keeps
+    /// its name activates live and keeps the plugin added at launch.
     ///
     /// A closure `|app: &mut App| { ... }` is a plugin too.
     fn app_plugin(&self) -> Option<Box<dyn Plugin>> {
