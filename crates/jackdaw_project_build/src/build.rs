@@ -35,6 +35,9 @@ use crate::plan::{self, PlanError, SdkManifest};
 use crate::sdk_paths::SdkPaths;
 use crate::shim::{self, ShimSpec};
 
+/// Preserve locked private dependencies in an opt-in source extension build.
+const PRESERVE_EXTENSION_LOCK: &str = "JACKDAW_PRESERVE_EXTENSION_LOCK";
+
 #[derive(Debug)]
 pub enum ProjectBuildError {
     Io(std::io::Error),
@@ -285,7 +288,21 @@ pub fn build_project_dylib_with_cache(
     } else {
         None
     };
-    let shim_dir = shim::ensure_shim(spec, build_dir, &sdk_svh)?;
+    let pins = if spec.extension_type.is_some()
+        && std::env::var_os(PRESERVE_EXTENSION_LOCK).as_deref() == Some(std::ffi::OsStr::new("1"))
+    {
+        let lock = crate::bevy_source::workspace_lockfile(&spec.project_root)
+            .map_err(std::io::Error::other)?;
+        Some(ExtensionPins::read(&lock)?)
+    } else {
+        None
+    };
+    let shim_dir = shim::ensure_shim_with_patches(
+        spec,
+        build_dir,
+        &sdk_svh,
+        pins.as_ref().map_or("", |p| p.patches.as_str()),
+    )?;
 
     // Pin the shim's toolchain to the SDK's. The shim is outside the
     // user's workspace, so it would otherwise build with the ambient
@@ -363,12 +380,23 @@ pub fn build_project_dylib_with_cache(
     // manifest's contents, so hashing it first turned a manifest that
     // had yet to be generated into a bare "No such file or directory"
     // from the wrong end of the pipeline.
-    if sdk.lockfile.is_file() {
-        let identity = sdk_identity(sdk)?;
+    if sdk.lockfile.is_file() || pins.is_some() {
+        let mut identity = sdk_identity(sdk)?;
+        if let Some(pins) = &pins {
+            let mut hasher = DefaultHasher::new();
+            pins.lock.hash(&mut hasher);
+            pins.patches.hash(&mut hasher);
+            identity.push_str(&format!("-project-{:016x}", hasher.finish()));
+        }
         let identity_path = shim_dir.join(".jackdaw-sdk-id");
         let prior_identity = std::fs::read_to_string(&identity_path).ok();
-        if prior_identity.as_deref() != Some(identity.as_str()) {
-            let lockfile = std::fs::read(&sdk.lockfile)?;
+        if prior_identity.as_deref() != Some(identity.as_str())
+            || !shim_dir.join("Cargo.lock").is_file()
+        {
+            let lockfile = match &pins {
+                Some(pins) => pins.lock.clone(),
+                None => std::fs::read(&sdk.lockfile)?,
+            };
             let shim_lock = shim_dir.join("Cargo.lock");
             if std::fs::read(&shim_lock).ok().as_deref() != Some(lockfile.as_slice()) {
                 std::fs::write(shim_lock, lockfile)?;
@@ -379,6 +407,11 @@ pub fn build_project_dylib_with_cache(
 
     let plan_path = build_dir.join("plan.txt");
     let edges = plan::write_plan(&shim_dir, &manifest, &sdk.deps, &plan_path)?;
+    // Metadata resolves the generated shim. Validate the resulting lock before
+    // the --locked compile, including any drift caused by that resolution.
+    if let Some(pins) = pins {
+        pins.verify(&sdk.lockfile, &shim_dir.join("Cargo.lock"), &manifest)?;
+    }
 
     // Key the target dir by everything cargo cannot fingerprint: the
     // plan and wrapper contents.
@@ -469,6 +502,102 @@ pub fn build_project_dylib_with_cache(
         .map_err(|error| error.error)?;
 
     Ok(ProjectBuild { dylib, edges })
+}
+
+/// Keep the extension workspace's complete resolution (including duplicate
+/// versions and Git revisions). Cargo owns the graph, so never splice two
+/// package arrays whose dependency strings may have different meanings.
+struct ExtensionPins {
+    lock: Vec<u8>,
+    patches: String,
+}
+
+type Pin = (String, String, Option<String>);
+
+fn lock_pins(bytes: &[u8]) -> std::io::Result<std::collections::BTreeSet<Pin>> {
+    use std::io::Error;
+    let table: toml::Table =
+        toml::from_str(std::str::from_utf8(bytes).map_err(Error::other)?).map_err(Error::other)?;
+    table
+        .get("package")
+        .and_then(toml::Value::as_array)
+        .ok_or_else(|| Error::other("missing Cargo.lock package list"))?
+        .iter()
+        .map(|p| {
+            let field = |k: &str| p.get(k).and_then(toml::Value::as_str).map(str::to_owned);
+            Ok((
+                field("name").ok_or_else(|| Error::other("missing package name"))?,
+                field("version").ok_or_else(|| Error::other("missing package version"))?,
+                field("source"),
+            ))
+        })
+        .collect()
+}
+
+impl ExtensionPins {
+    fn read(path: &Path) -> std::io::Result<Self> {
+        use std::io::Error;
+        let lock = std::fs::read(path)?;
+        let mut workspace: toml::Table =
+            toml::from_str(&std::fs::read_to_string(path.with_file_name("Cargo.toml"))?)
+                .map_err(Error::other)?;
+        // Cargo only applies patches declared in the root workspace.
+        let mut patches = String::new();
+        if let Some(mut patch) = workspace.remove("patch") {
+            for (_, source) in patch
+                .as_table_mut()
+                .ok_or_else(|| Error::other("invalid patch table"))?
+                .iter_mut()
+            {
+                for (_, dep) in source
+                    .as_table_mut()
+                    .ok_or_else(|| Error::other("invalid patch source"))?
+                    .iter_mut()
+                {
+                    if let Some(value) = dep.get_mut("path") {
+                        let relative = value
+                            .as_str()
+                            .ok_or_else(|| Error::other("invalid patch path"))?;
+                        let root = path
+                            .parent()
+                            .ok_or_else(|| Error::other("missing workspace root"))?;
+                        *value =
+                            toml::Value::String(root.join(relative).to_string_lossy().into_owned());
+                    }
+                }
+            }
+            let mut root = toml::Table::new();
+            root.insert("patch".into(), patch);
+            patches = toml::to_string(&root).map_err(Error::other)?;
+        }
+        Ok(Self { lock, patches })
+    }
+
+    fn verify(&self, sdk: &Path, resolved: &Path, manifest: &SdkManifest) -> std::io::Result<()> {
+        let shared = lock_pins(&std::fs::read(sdk)?)?;
+        let private = lock_pins(&self.lock)?;
+        for pin in lock_pins(&std::fs::read(resolved)?)? {
+            let (name, version, source) = &pin;
+            let key = name.replace('-', "_");
+            let redirected = manifest.artifact(&key, version).is_some();
+            let abi = key == "bevy"
+                || key.starts_with("bevy_") && manifest.version_count(&key) > 0
+                || key == "jackdaw_api"
+                || key == "jackdaw_api_internal";
+            if (redirected || abi) && !shared.contains(&pin) {
+                return Err(std::io::Error::other(format!(
+                    "extension conflicts with SDK: {pin:?}"
+                )));
+            }
+            if !redirected && source.is_some() && !private.contains(&pin) && !shared.contains(&pin)
+            {
+                return Err(std::io::Error::other(format!(
+                    "unlocked extension dependency: {pin:?}"
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Turn one line of `cargo --message-format=json-render-diagnostics` into a
@@ -714,6 +843,52 @@ fn dylib_file_name(crate_name: &str) -> String {
 mod tests {
     use super::*;
     use crate::sdk_paths::host_triple;
+
+    #[test]
+    fn extension_lock_supplies_private_pins_without_replacing_sdk_pins() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let sdk = dir.join("sdk.lock");
+        let lock = dir.join("Cargo.lock");
+        let resolved = dir.join("resolved.lock");
+        let shared = "[[package]]\nname='bevy'\nversion='0.20.0-dev'\nsource='git+https://example.invalid/bevy#aaaa'\n";
+        let private = "[[package]]\nname='extra'\nversion='1'\nsource='git+https://example.invalid/extra#bbbb'\n[[package]]\nname='extra'\nversion='2'\nsource='registry+example'\n";
+        std::fs::write(&sdk, shared).unwrap();
+        std::fs::write(&lock, format!("{shared}{private}")).unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[patch.crates-io]\nextra={path='local'}",
+        )
+        .unwrap();
+        let pins = ExtensionPins::read(&lock).unwrap();
+        let patch: toml::Table = toml::from_str(&pins.patches).unwrap();
+        assert_eq!(
+            Path::new(
+                patch["patch"]["crates-io"]["extra"]["path"]
+                    .as_str()
+                    .unwrap()
+            ),
+            dir.join("local")
+        );
+        assert_eq!(lock_pins(&pins.lock).unwrap().len(), 3);
+        pins.verify(&sdk, &lock, &empty_manifest()).unwrap();
+        for (revision, expected) in [
+            ("aaaa", "conflicts with SDK"),
+            ("bbbb", "unlocked extension"),
+        ] {
+            std::fs::write(
+                &resolved,
+                format!("{shared}{private}").replace(revision, "cccc"),
+            )
+            .unwrap();
+            assert!(
+                pins.verify(&sdk, &resolved, &empty_manifest())
+                    .unwrap_err()
+                    .to_string()
+                    .contains(expected)
+            );
+        }
+    }
 
     fn project(name: &str, lib_rs: &str) -> PathBuf {
         use std::sync::atomic::{AtomicUsize, Ordering};

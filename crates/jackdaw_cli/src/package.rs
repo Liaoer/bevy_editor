@@ -31,7 +31,7 @@ use jackdaw_env::sdk_toolchain_command;
 use jackdaw_project_build::plan::SdkManifest;
 use jackdaw_project_build::sdk_paths::SdkPaths;
 
-/// `cargo xtask package-sdk --out <dir> [--workspace <path>] [--artifacts <file>]`.
+/// `cargo xtask package-sdk --out <dir> [--workspace <path>] [--build-output <dir>] [--artifacts <file>]`.
 pub fn cmd_package_sdk(args: &[String]) -> ExitCode {
     let Some(out) = flag_value(args, "--out") else {
         eprintln!("jackdaw package-sdk: --out <dir> is required");
@@ -49,7 +49,9 @@ pub fn cmd_package_sdk(args: &[String]) -> ExitCode {
     };
 
     let artifacts = flag_value(args, "--artifacts").map(PathBuf::from);
-    match package(&workspace, &out, artifacts.as_deref()) {
+    match bundle_sdk(&workspace, args)
+        .and_then(|sdk| package(&workspace, &sdk, &out, artifacts.as_deref()))
+    {
         Ok(summary) => {
             println!("jackdaw package-sdk: staged {summary} at {}", out.display());
             ExitCode::SUCCESS
@@ -61,7 +63,7 @@ pub fn cmd_package_sdk(args: &[String]) -> ExitCode {
     }
 }
 
-/// `cargo xtask bundle --out <dir> [--workspace <path>] [--artifacts <file>]`:
+/// `cargo xtask bundle --out <dir> [--workspace <path>] [--build-output <dir>] [--artifacts <file>]`:
 /// the full downloadable release layout - the SDK layout (`package-sdk`)
 /// plus the editor, the CLI, and the runtime dylibs the editor and
 /// extensions load, staged at the bundle root beside the binaries. Combined
@@ -85,7 +87,9 @@ pub fn cmd_bundle(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     };
     let artifacts = flag_value(args, "--artifacts").map(PathBuf::from);
-    match bundle(&workspace, &out, artifacts.as_deref()) {
+    match bundle_sdk(&workspace, args)
+        .and_then(|sdk| bundle(&workspace, &sdk, &out, artifacts.as_deref()))
+    {
         Ok(summary) => {
             println!("jackdaw bundle: staged {summary} at {}", out.display());
             ExitCode::SUCCESS
@@ -97,10 +101,48 @@ pub fn cmd_bundle(args: &[String]) -> ExitCode {
     }
 }
 
-fn bundle(workspace: &Path, out: &Path, artifacts: Option<&Path>) -> Result<String, String> {
+fn bundle_sdk(workspace: &Path, args: &[String]) -> Result<SdkPaths, String> {
+    if !args.iter().any(|arg| arg == "--build-output") {
+        return Ok(SdkPaths::for_workspace_profile(workspace, "release"));
+    }
+    let output = flag_value(args, "--build-output")
+        .filter(|path| !path.is_empty() && !path.starts_with("--"))
+        .ok_or("--build-output requires a directory")?;
+    // Re-running Cargo here could select another configuration or output root.
+    if flag_value(args, "--artifacts").is_none() {
+        return Err("--build-output requires --artifacts from the same release build".into());
+    }
+    Ok(SdkPaths::for_workspace_output(
+        workspace,
+        Path::new(&output),
+        "release",
+    ))
+}
+
+#[cfg(test)]
+#[test]
+fn external_output_requires_the_original_build_messages() {
+    let root = Path::new("workspace");
+    let mut args = vec!["--build-output".to_string(), "other".into()];
+    assert!(bundle_sdk(root, &args).is_err());
+    args.extend(["--artifacts".into(), "messages.jsonl".into()]);
+    assert!(bundle_sdk(root, &args).unwrap().dylib.starts_with("other"));
+    assert!(
+        bundle_sdk(root, &[])
+            .unwrap()
+            .dylib
+            .starts_with(root.join("target"))
+    );
+}
+
+fn bundle(
+    workspace: &Path,
+    sdk: &SdkPaths,
+    out: &Path,
+    artifacts: Option<&Path>,
+) -> Result<String, String> {
     // The SDK layout first (sdk/, wrapper, Cargo.lock, toolchain).
-    let sdk_summary = package(workspace, out, artifacts)?;
-    let sdk = SdkPaths::for_workspace_profile(workspace, "release");
+    let sdk_summary = package(workspace, sdk, out, artifacts)?;
     let profile_dir = sdk
         .dylib
         .parent()
@@ -129,10 +171,10 @@ fn bundle(workspace: &Path, out: &Path, artifacts: Option<&Path>) -> Result<Stri
     let std_lib = format!("{prefix}std");
     let mut dylibs = 0;
     for required in ["bevy_dylib", "jackdaw_dylib"] {
-        copy_rust_dependency_dylib(&sdk, out, required)?;
+        copy_rust_dependency_dylib(sdk, out, required)?;
         dylibs += 1;
     }
-    match target_libdir(&sdk) {
+    match target_libdir(sdk) {
         Some(libdir) => dylibs += copy_matching(&libdir, out, &[std_lib.as_str()])?,
         None => eprintln!(
             "jackdaw bundle: warning: could not resolve the toolchain lib dir; std not bundled (the editor will need it on the library path)"
@@ -385,8 +427,12 @@ fn copy_matching(from: &Path, to: &Path, prefixes: &[&str]) -> Result<usize, Str
     Ok(count)
 }
 
-fn package(workspace: &Path, out: &Path, artifacts: Option<&Path>) -> Result<String, String> {
-    let sdk = SdkPaths::for_workspace_profile(workspace, "release");
+fn package(
+    workspace: &Path,
+    sdk: &SdkPaths,
+    out: &Path,
+    artifacts: Option<&Path>,
+) -> Result<String, String> {
     if !sdk.dylib_exists() {
         return Err(format!(
             "release SDK dylib not found at {}; build it first \
@@ -397,8 +443,10 @@ fn package(workspace: &Path, out: &Path, artifacts: Option<&Path>) -> Result<Str
     }
     match artifacts {
         Some(messages) => {
-            let manifest = SdkManifest::from_build_messages(workspace, &sdk, &read(messages)?)
-                .map_err(|e| {
+            let json = read(messages)?;
+            sdk.check_build_output(&json)?;
+            let manifest =
+                SdkManifest::from_build_messages(workspace, sdk, &json).map_err(|e| {
                     format!("reading the SDK manifest from {}: {e}", messages.display())
                 })?;
             if manifest.is_empty() {
@@ -409,7 +457,7 @@ fn package(workspace: &Path, out: &Path, artifacts: Option<&Path>) -> Result<Str
                 ));
             }
         }
-        None => ensure_manifest(workspace, &sdk)?,
+        None => ensure_manifest(workspace, sdk)?,
     }
 
     let sdk_out = out.join("sdk");
@@ -502,7 +550,7 @@ fn package(workspace: &Path, out: &Path, artifacts: Option<&Path>) -> Result<Str
     // exist on the machine that unpacks this, so the libraries are
     // staged here and the path rewritten to the one directory that
     // travels with the bundle.
-    let native_libs = stage_native_libs(&sdk, &native_out)?;
+    let native_libs = stage_native_libs(sdk, &native_out)?;
     // Empty when nothing was staged, rather than a path to a directory
     // that was never created. Every platform whose native libraries are
     // system wide records none, and a consumer should see that plainly.

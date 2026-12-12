@@ -45,9 +45,21 @@ pub struct ShimSpec {
 /// shim embeds so the editor can match the library to its own SDK before
 /// opening it.
 pub fn ensure_shim(spec: &ShimSpec, jackdaw_dir: &Path, sdk_svh: &str) -> std::io::Result<PathBuf> {
+    ensure_shim_with_patches(spec, jackdaw_dir, sdk_svh, "")
+}
+
+pub(crate) fn ensure_shim_with_patches(
+    spec: &ShimSpec,
+    jackdaw_dir: &Path,
+    sdk_svh: &str,
+    patches: &str,
+) -> std::io::Result<PathBuf> {
     let shim_dir = jackdaw_dir.join("shim");
     std::fs::create_dir_all(shim_dir.join("src"))?;
-    write_if_changed(&shim_dir.join("Cargo.toml"), &manifest_source(spec))?;
+    write_if_changed(
+        &shim_dir.join("Cargo.toml"),
+        &(manifest_source(spec) + patches),
+    )?;
     write_if_changed(&shim_dir.join("src/lib.rs"), &lib_source(spec, sdk_svh))?;
     Ok(shim_dir)
 }

@@ -307,9 +307,18 @@ impl SdkPaths {
     /// Like [`for_workspace`](Self::for_workspace) but for a specific
     /// cargo profile directory (`debug` / `release`).
     pub fn for_workspace_profile(workspace_root: &std::path::Path, profile: &str) -> Self {
+        Self::for_workspace_output(workspace_root, &workspace_root.join("target"), profile)
+    }
+
+    /// The workspace layout when build products are stored outside the checkout.
+    pub fn for_workspace_output(
+        workspace_root: &std::path::Path,
+        output: &std::path::Path,
+        profile: &str,
+    ) -> Self {
         let triple = host_triple().to_string();
-        let host_dir = workspace_root.join("target").join(profile);
-        let triple_dir = workspace_root.join("target").join(&triple).join(profile);
+        let host_dir = output.join(profile);
+        let triple_dir = output.join(&triple).join(profile);
         Self::from_dev_dirs(
             &host_dir,
             &triple_dir,
@@ -328,6 +337,43 @@ impl SdkPaths {
             let sdk = Self::for_workspace_profile(workspace_root, profile);
             sdk.dylib_exists().then_some(sdk)
         })
+    }
+
+    /// Reject a mixed artifact stream before staging changes either SDK directory.
+    pub fn check_build_output(&self, messages: &str) -> Result<(), String> {
+        let resolve = |path: &std::path::Path| {
+            dunce::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))
+        };
+        let target = resolve(self.deps.parent().ok_or("missing target profile")?)?;
+        let host = resolve(self.host_deps.parent().ok_or("missing host profile")?)?;
+        let dll = resolve(&self.dylib)?;
+        let mut found = false;
+        for line in messages.lines() {
+            let Ok(msg) = serde_json::from_str::<serde_json::Value>(line) else {
+                continue;
+            };
+            if msg["reason"] != "compiler-artifact" {
+                continue;
+            }
+            for path in msg["filenames"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str())
+            {
+                let path = resolve(std::path::Path::new(path))?;
+                if !path.starts_with(&target) && !path.starts_with(&host) {
+                    return Err(format!(
+                        "artifact outside selected build: {}",
+                        path.display()
+                    ));
+                }
+                found |= path == dll;
+            }
+        }
+        found
+            .then_some(())
+            .ok_or_else(|| format!("missing SDK artifact for {}", dll.display()))
     }
 
     pub fn dylib_exists(&self) -> bool {
@@ -541,6 +587,38 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&bundle);
         let _ = std::fs::remove_dir_all(&cache);
+    }
+
+    #[test]
+    fn external_output_is_bound_to_both_profiles_and_the_reported_sdk() {
+        let root = tempfile::tempdir().unwrap();
+        let output = root.path().join("external");
+        let sdk = SdkPaths::for_workspace_output(root.path(), &output, "release");
+        assert_eq!(sdk.lockfile, root.path().join("Cargo.lock"));
+        assert!(sdk.wrapper.starts_with(output.join("release")));
+        assert!(
+            sdk.dylib
+                .starts_with(output.join(host_triple()).join("release"))
+        );
+        for file in [&sdk.dylib, &sdk.wrapper, &sdk.lockfile] {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, []).unwrap();
+        }
+        let messages = |files: &[&PathBuf]| {
+            serde_json::json!({
+                "reason":"compiler-artifact", "filenames":files
+            })
+            .to_string()
+        };
+        assert!(
+            sdk.check_build_output(&messages(&[&sdk.dylib, &sdk.wrapper]))
+                .is_ok()
+        );
+        assert!(sdk.check_build_output(&messages(&[&sdk.wrapper])).is_err());
+        assert!(
+            sdk.check_build_output(&messages(&[&sdk.dylib, &sdk.lockfile]))
+                .is_err()
+        );
     }
 
     /// A workspace SDK reads its libraries from the directories the

@@ -139,11 +139,35 @@ impl ProjectManifest {
     }
 
     pub(crate) fn apply_native_pie_features(&self, command: &mut std::process::Command) {
+        let extra = if self.native_pie {
+            if let Some(config) =
+                std::env::var_os("JACKDAW_DEV_NATIVE_PIE_CONFIG").filter(|path| !path.is_empty())
+            {
+                command.arg("--config").arg(config);
+            }
+            std::env::var("JACKDAW_DEV_NATIVE_PIE_FEATURES").unwrap_or_default()
+        } else {
+            String::new()
+        };
+        self.add_pie_feature_arguments(command, &extra);
+    }
+
+    fn add_pie_feature_arguments(&self, command: &mut std::process::Command, extra: &str) {
         if self.default_features == Some(false) {
             command.arg("--no-default-features");
         }
-        if !self.features.is_empty() {
-            command.arg("--features").arg(self.features.join(","));
+        let mut features: Vec<_> = self.features.iter().map(String::as_str).collect();
+        for feature in extra
+            .split(',')
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        {
+            if !features.contains(&feature) {
+                features.push(feature);
+            }
+        }
+        if !features.is_empty() {
+            command.arg("--features").arg(features.join(","));
         }
     }
 
@@ -434,6 +458,32 @@ pub fn pins_toml_for_bevy(bevy: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn development_pie_features_extend_the_manifest_selection() {
+        let manifest = ProjectManifest {
+            native_pie: true,
+            default_features: Some(false),
+            features: vec!["native".into(), "gi".into()],
+            ..Default::default()
+        };
+        let arguments = |extra| {
+            let mut command = std::process::Command::new("cargo");
+            manifest.add_pie_feature_arguments(&mut command, extra);
+            command
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            arguments(""),
+            ["--no-default-features", "--features", "native,gi"]
+        );
+        assert_eq!(
+            arguments("flatkit, gi,flatkit"),
+            ["--no-default-features", "--features", "native,gi,flatkit"]
+        );
+    }
 
     #[test]
     fn missing_manifest_reads_as_default() {
