@@ -209,6 +209,7 @@ pub fn run_with(commands: LaunchCommands, extend: impl FnOnce(&mut App)) -> AppE
         .add_plugins(default_plugins);
     app.add_plugins(editor_plugins);
     extend(&mut app);
+    crate::dev_restart::install(&mut app);
 
     // The resolved asset root, so the open flow can tell whether a requested project is
     // the one this process reads assets for.

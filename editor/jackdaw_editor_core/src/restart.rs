@@ -156,6 +156,9 @@ pub fn relaunch_command(exe: &Path, args: &[OsString], project: &Path) -> Comman
 /// Replace this process with one whose asset root is `project`.
 /// Never returns.
 pub fn relaunch_into_project(project: &Path) -> ! {
+    if crate::dev_restart::handoff(project) {
+        std::process::exit(0);
+    }
     let exe = match std::env::current_exe() {
         Ok(p) => p,
         Err(e) => {
@@ -184,6 +187,11 @@ pub fn relaunch_into_editor(executable: &Path, project: &Path) -> ! {
 /// this uses `exec` to replace the current process image; on
 /// Windows it spawns a detached child and exits. Never returns.
 pub fn restart_jackdaw() -> ! {
+    if let Some(project) = crate::project::requested_project()
+        && crate::dev_restart::handoff(&project)
+    {
+        std::process::exit(0);
+    }
     let exe = match std::env::current_exe() {
         Ok(p) => p,
         Err(e) => {

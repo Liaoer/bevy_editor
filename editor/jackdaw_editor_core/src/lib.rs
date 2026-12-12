@@ -133,6 +133,7 @@ pub mod preview_context;
 pub(crate) mod preview_model;
 pub(crate) mod primitive_ops;
 pub use primitive_ops::{bool_param, float_param, int_param, scene_node, vec3_param};
+mod dev_restart;
 pub mod probe_bake;
 pub mod progress;
 pub mod project;
