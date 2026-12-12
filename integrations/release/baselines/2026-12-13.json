@@ -1,0 +1,148 @@
+{
+  "baseline": "2026-12-13",
+  "platform": "x86_64-pc-windows-msvc",
+  "editor_rust": "1.100.0",
+  "game_rust": "1.99.1",
+  "editor_upstream": "8bdc20288492b41ec219763e483430ca980283c6",
+  "editor_sdk_svh": "cb5179397064e012fd1e547b8c774f06",
+  "repositories": {
+    "bevy_editor": "db4de36e00aba1cb2792783c467b06ecb2f3adb0",
+    "bevy_ability": "d3fdaaa95e04d028e5e60c57c2c42d064105e7c8",
+    "bevy_inventory": "fa4704cfea34c652e2bfdcdc546375afa8353ab9",
+    "bevy_tutorials": "c5f1b65684db76496185b9b6c0af2782ccca541a",
+    "bevy_weather": "f10f37bed8ac9dbbd7152af1510706bbff6a9711",
+    "bevy_toon": "9d54bbe4ab13995ebd508e1af21a6f976c832f3a",
+    "townscaper_grid_bevy": "fae1bb87080e7e4ff8dc05dae7ae0bd64027eff7",
+    "bevy_cinemachine": "5d619974f3b5951f9e67f333712437c908518dc3",
+    "bevy_builder": "d615f90acca65c32363ec30342e9b09e8def4aaf",
+    "ShanHaiWu": "c6ad56f962a8554013e06c2f789ca94ff4eb54a2"
+  },
+  "game_gitlinks": {
+    "bevy_engine": "b3bdd75becaffe9a16677cf5bae5bd6d198f052b",
+    "crates/bevy_ahoy": "b56a66eb229c6b214dc988c1c7b64534f9db8734",
+    "crates/bevy_animation_bsn": "fca5163bb1e02eff18a9bf8841207336edeb05fc",
+    "crates/bevy_enhanced_input": "d7be47fd91184c1bb1ff1f5a40d073d36a18547e",
+    "crates/bevy_third_person_camera": "df3eb12128f0d332b60a516d294aa85ae39e8df7",
+    "crates/big_brain": "76654d94ce8a434a545c4af857f0f6ad8df71926",
+    "plugins/bevy_ability": "717dcb6ed15b4140d3a1c56d4bee15f3b26491b8",
+    "plugins/bevy_builder": "4452dfd5fcde6e50218a57d121df1d7960ef0951",
+    "plugins/bevy_cinemachine": "7469433c98517c558a76c53c0f6999a08c3dfbe0",
+    "plugins/bevy_gi": "49b73237cac672ef6b6ce30f0bf69ddda4f3eb6a",
+    "plugins/bevy_grass": "ca61a2e6e8a473f2413afe5fdd47c96d2ccc8b24",
+    "plugins/bevy_inventory": "e238d344f283bd5f6b2839eeb90ffb3b1ef08812",
+    "plugins/bevy_toon": "e9dd17a1990518a9a682d4e51bff70ee58562976",
+    "plugins/bevy_tutorials": "998046c371f531b32327b213f85a600a5ef95089",
+    "plugins/bevy_weather": "37feed3a2017d5e6a353a56659c9845648713143",
+    "plugins/bevy_wind": "967198d72abe9706cc66a97a23a9da3638856c8c",
+    "plugins/townscaper_grid_bevy": "85f9503cf00fe3eb198ae2624bad489481a8434d"
+  },
+  "native_tools_features": [
+    "native",
+    "third_person"
+  ],
+  "tested_pie_features": [
+    "native",
+    "cinemachine",
+    "editor",
+    "jackdaw-native-pie",
+    "gi"
+  ],
+  "pie_worktree_note": "PIE was verified in the existing ShanHaiWu worktree with separate, uncommitted GI changes. The project manifest at the recorded commit omits gi.",
+  "release_sha256": {
+    "jackdaw.exe": "ff1025ee580275b6efead74bb2ca8a7f654c5249af84649f3520790b27eaa05e",
+    "jd.exe": "ba640084bb451708b5e162bfd0bef4d16782f82e5084f3cae608da7e5a87b3b5",
+    "sdk/x86_64-pc-windows-msvc/jackdaw_sdk.dll": "42631c7e71ecf111f8e08b335a0aac8feca94d77e2512e28e701a8d1b92a5a94",
+    "tools/ShanHaiWu.exe": "85885e59532c154399a377cbc1bc03c917a1b460a31574895ed17e4fb14f9491",
+    "tools/compile_building_recipe.exe": "869aa5965f3721cbf77a452d7a91d4183275132920004e3133f13ced19183598"
+  },
+  "plugins": [
+    {
+      "id": "bevy_ability.authoring",
+      "label": "ability",
+      "name": "bevy_ability_authoring",
+      "version": "0.1.0",
+      "dll_sha256": "8c99c3641484e5a4e4fdfe2a45a818ae2ccbc1f156ebb909a243c40638957478",
+      "bundle_sha256": "33b368939c1e35b9f8aa9423ea174636dda49b5aea6b6a3ed02d376a149545fb"
+    },
+    {
+      "id": "bevy_inventory.authoring",
+      "label": "inventory",
+      "name": "bevy_inventory_authoring",
+      "version": "0.1.0",
+      "dll_sha256": "219a06f4409872f264e1c9e0a10e8b09da10d8dbea06871e3ad8f437116204d6",
+      "bundle_sha256": "6b6f5480140e24dc8698f29931608fae5da1ed8172a39b391ec6893c732e0118"
+    },
+    {
+      "id": "bevy_tutorials.authoring",
+      "label": "tutorials",
+      "name": "bevy_tutorials_authoring",
+      "version": "0.1.0",
+      "dll_sha256": "92443804d311e2eaca79e46235135f97ec860339e69da69856c6cdbe6274673f",
+      "bundle_sha256": "14fc0ab64bb791ed1f16e67ba4e8dff8a7faca7a5b0559aa904fc6b6cb375baf"
+    },
+    {
+      "id": "bevy_weather.authoring",
+      "label": "weather",
+      "name": "bevy_weather_authoring",
+      "version": "0.1.0",
+      "dll_sha256": "269a430a93073486327d65c796faff27917199e2a93d59b53c9cb54cc8c506f1",
+      "bundle_sha256": "a93d6ed290066e1247d43a211217c756dcd845b5f4bc88327210f52bf220c1de"
+    },
+    {
+      "id": "flatkit.materials",
+      "label": "FlatKit Materials",
+      "name": "flatkit_materials",
+      "version": "0.1.0",
+      "dll_sha256": "cfd12fcae88d2afe67e79e3cb30c80b96b3aa8e263084226db0e9f540fc8a605",
+      "bundle_sha256": "43117b590e12abaf5b1211b72bd618698e0e63a9df6311dcb140d3c9f1078293"
+    },
+    {
+      "id": "townscaper.grid_workbench",
+      "label": "Townscaper",
+      "name": "townscaper_grid_workbench",
+      "version": "0.1.1",
+      "dll_sha256": "db5e66b811d0d76125ea85f244fb624e630f463007ea3eeb3fe8294a58494a11",
+      "bundle_sha256": "1e7177646a87cf37b35dbb5d3be7710ace8175622e110e94f15a7608743bc704"
+    },
+    {
+      "id": "shanhaiwu.camp",
+      "label": "Camp building placement",
+      "name": "shanhaiwu_camp",
+      "version": "0.1.0",
+      "dll_sha256": "7b40b013cc7566bff944ccce13682d0535dd7b7895cdad17e420e526b3bcca9c",
+      "bundle_sha256": "e7db909b7aa90fafe64fa5cbfb534800f72fcfa95e4e5c4abbefa7df8ce9b0f2"
+    },
+    {
+      "id": "shanhaiwu.render",
+      "label": "ShanHaiWu Materials",
+      "name": "shanhaiwu_render",
+      "version": "0.4.4",
+      "dll_sha256": "bc5d4c9a8db927f5dae90a7490c0c4a8252ba1eb6d7a1983fcdd42a8e993e969",
+      "bundle_sha256": "d78ced3307f830f50103a5432bf312c7f81539ac7c05964a424611332ac18878"
+    },
+    {
+      "id": "asp.materials",
+      "label": "ASP Materials",
+      "name": "asp_materials",
+      "version": "0.1.0",
+      "dll_sha256": "15d1d0de484707c7323f77e07912b3f90b14d500b6097b97cf7d2b954993f524",
+      "bundle_sha256": "1e2dde1b041ce458db58821c816ceccef9496c9623e86857dc57069812092c02"
+    },
+    {
+      "id": "bevy_cinemachine.workbench",
+      "label": "Cinemachine Workbench",
+      "name": "bevy_cinemachine_workbench",
+      "version": "0.1.1",
+      "dll_sha256": "e49837e4d892e1d5bf7386ca88a9f092a56c09c45f56231b737eb40079ed92c1",
+      "bundle_sha256": "1479603c04890091c1030d849b6c757721ae91e9794f6f6f5471078c5d718d1d"
+    },
+    {
+      "id": "bevy_builder.points",
+      "label": "Builder Points",
+      "name": "bevy_builder_points",
+      "version": "0.1.0",
+      "dll_sha256": "9b37e548263ccf9324567fda88f2c822b16f3e6046e02aa0add2fbdab86b04a2",
+      "bundle_sha256": "4fad27b9e59052bb2abd2b8bf1c92ec39e792e2e98acf95f94a04209d4ba1450"
+    }
+  ]
+}
