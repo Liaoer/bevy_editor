@@ -1122,7 +1122,10 @@ pub struct TerrainRenderPlugin;
 impl Plugin for TerrainRenderPlugin {
     fn build(&self, app: &mut App) {
         embedded_asset!(app, "shaders/terrain_splat.wesl");
-        bevy::shader::load_shader_library!(app, "shaders/terrain_splat_input.wesl");
+        // Headless games still load terrain sidecars without a renderer.
+        if app.world().contains_resource::<Assets<bevy::shader::Shader>>() {
+            bevy::shader::load_shader_library!(app, "shaders/terrain_splat_input.wesl");
+        }
         app.add_plugins(MaterialPlugin::<TerrainSplatMaterial>::default())
             .init_resource::<LayerTexels>()
             .add_systems(PreUpdate, texels::follow_layer_reads);

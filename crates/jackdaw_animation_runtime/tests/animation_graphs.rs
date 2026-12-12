@@ -1155,21 +1155,21 @@ fn sparse_overlay_keeps_base_channels_and_uses_only_the_base_event_clock() {
     let hip = sliding_clip(&mut app, &["Armature", "Hips"]);
     let arm_ids = ["Armature", "Hips", "Arm"].map(Name::new);
     let arm = AnimationTargetId::from_names(arm_ids.iter());
-    let translation = AnimatableKeyframeCurve::new([(0.0, Vec3::Y), (1.0, Vec3::Y)]).unwrap();
+    let translation = BlendableKeyframeCurve::new([(0.0, Vec3::Y), (1.0, Vec3::Y)]).unwrap();
     app.world_mut()
         .resource_mut::<Assets<AnimationClip>>()
         .get_mut(&hip)
         .unwrap()
         .add_curve_to_target(
             arm,
-            AnimatableCurve::new(animated_field!(Transform::translation), translation),
+            BlendableCurve::new(animated_field!(Transform::translation), translation),
         );
     let mut waving = AnimationClip::default();
     waving.add_curve_to_target(
         arm,
-        AnimatableCurve::new(
+        BlendableCurve::new(
             animated_field!(Transform::scale),
-            AnimatableKeyframeCurve::new([(0.0, Vec3::splat(4.0)), (1.0, Vec3::splat(4.0))])
+            BlendableKeyframeCurve::new([(0.0, Vec3::splat(4.0)), (1.0, Vec3::splat(4.0))])
                 .unwrap(),
         ),
     );

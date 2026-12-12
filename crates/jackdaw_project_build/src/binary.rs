@@ -1035,7 +1035,9 @@ mod tests {
         let exe = target.path().join("debug").join("jackdaw");
         assert_eq!(cargo_target_dir_of(&exe).as_deref(), Some(target.path()));
 
-        let installed = tempfile::tempdir().unwrap();
+        // A managed build can put TEMP inside its actual Cargo target.
+        // The installed fixture needs a location outside that tree.
+        let installed = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
         assert_eq!(
             cargo_target_dir_of(&installed.path().join("bin").join("jd")),
             None

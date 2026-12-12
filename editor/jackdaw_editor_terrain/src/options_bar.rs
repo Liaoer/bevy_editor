@@ -780,20 +780,17 @@ fn spawn_detail_paint_bar(
             TextureField::DetailHeightPercent,
         );
     } else if paint.detail_map == DetailPaintMap::Color {
-        let [r, g, b] = paint.detail_color.map(|byte| f32::from(byte) / 255.0);
+        let [r, g, b] = paint.detail_color;
         commands
-            .spawn((
-                jackdaw_feathers::color_picker::color_picker(
-                    jackdaw_feathers::color_picker::ColorPickerProps::new()
-                        .with_color([r, g, b, 1.0]),
-                ),
-                ChildOf(parent),
+            .spawn_scene(jackdaw_feathers::color_picker::color_picker(
+                Color::srgb_u8(r, g, b),
             ))
+            .insert(ChildOf(parent))
             .observe(
-                |event: On<jackdaw_feathers::color_picker::ColorPickerChangeEvent>,
+                |event: On<jackdaw_feathers::color_picker::ColorPickerEdit>,
                  mut paint: ResMut<TerrainPaintState>| {
-                    let [r, g, b, _] = event.color;
-                    paint.detail_color = [r, g, b]
+                    let Srgba { red, green, blue, .. } = event.color.to_srgba();
+                    paint.detail_color = [red, green, blue]
                         .map(|component| (component.clamp(0.0, 1.0) * 255.0).round() as u8);
                 },
             );

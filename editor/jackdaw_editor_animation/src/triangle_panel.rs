@@ -4,7 +4,7 @@ use crate::{
     graph_window::{ParameterControl, choose_preview},
     triangle_edit::{ConfigureTriangleOp, EditTriangleSampleOp, PreviewTriangleOp},
 };
-use bevy::ui_widgets::{SliderValue, ValueChange};
+use bevy::ui_widgets::{NumericValue, SliderValue, ValueChange};
 use bevy::{
     math::DVec2,
     picking::events::{PointerCancel, PointerDrag, PointerDragEnd, PointerPress},
@@ -18,7 +18,7 @@ use jackdaw_api::{op::OperatorCommandsExt as _, prelude::*};
 use jackdaw_editor_core::selection::Selection;
 use jackdaw_feathers::{
     button::{ButtonOperatorCall, ButtonProps, ButtonSize, button},
-    number_input::ScrubNumberInputValue,
+    number_input::{NumberEdit, NumberEdits},
     options_bar::spawn_scrub_chip,
     slider_row::FieldKind,
     text_edit::{TextEditCommitEvent, TextEditProps, text_edit},
@@ -434,15 +434,22 @@ fn axis_commit(e: On<TextEditCommitEvent>, q: Query<&Axis>, mut cmd: Commands) {
             .call();
     }
 }
-fn coordinate_commit(e: On<ValueChange<f32>>, q: Query<&Coordinate>, mut cmd: Commands) {
+fn coordinate_commit(
+    e: On<ValueChange<f32>>,
+    q: Query<&Coordinate>,
+    edits: NumberEdits,
+    mut cmd: Commands,
+) {
     if let Ok(c) = q.get(e.source) {
         cmd.entity(e.source)
-            .insert(ScrubNumberInputValue::F32(if e.is_final {
+            .insert(NumericValue::F32(if e.is_final {
                 c.saved
             } else {
                 e.value
             }));
-        if e.is_final && c.saved != e.value {
+        if edits.read(e.source, f64::from(e.value), e.is_final) == NumberEdit::Commit
+            && c.saved != e.value
+        {
             cmd.operator(EditTriangleSampleOp::ID)
                 .param("name", c.state.clone())
                 .param("index", c.index as i64)

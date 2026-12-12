@@ -97,8 +97,7 @@ fn escape_is_free(
     recording: Res<crate::keybind_settings::KeybindRecordingState>,
     add_entity_picker: Query<(), With<crate::add_entity_picker::AddEntityPicker>>,
     menu_popups: Query<&bevy::ui_widgets::MenuFocusState, With<bevy::ui_widgets::MenuPopup>>,
-    menu_took_escape: Res<MenuTookEscape>,
-    frame: Res<bevy::diagnostic::FrameCount>,
+    (menu_took_escape, frame): (Res<MenuTookEscape>, Res<bevy::diagnostic::FrameCount>),
 ) -> bool {
     if selection.entities.is_empty() || guards.is_any_interaction_active() {
         return false;

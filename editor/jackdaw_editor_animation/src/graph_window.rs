@@ -8,7 +8,7 @@ use bevy::feathers::controls::FeathersCheckbox;
 use bevy::feathers::theme::ThemedText;
 use bevy::prelude::*;
 use bevy::ui::Checked;
-use bevy::ui_widgets::{SliderValue, ValueChange};
+use bevy::ui_widgets::{NumericValue, SliderValue, ValueChange};
 use jackdaw_animation_runtime::{
     AnimationGraphPlayback, AnimationGraphRef, AnimationGraphState, AnimationMotion,
     AnimationParameterKind, AnimationParams,
@@ -35,7 +35,7 @@ use crate::graph_ops::{
     AnimationGraphSetStateOp,
 };
 use jackdaw_feathers::{
-    number_input::ScrubNumberInputValue, options_bar::spawn_scrub_chip, slider_row::FieldKind,
+    number_input::{NumberEdit, NumberEdits}, options_bar::spawn_scrub_chip, slider_row::FieldKind,
 };
 
 /// Catalog id of the dock window this module builds.
@@ -158,7 +158,7 @@ pub fn animation_graph_window_content() -> impl Bundle {
             ..default()
         },
         BackgroundColor(tokens::PANEL_BG),
-        jackdaw_feathers::scroll::scroll_area(),
+        bevy::ui_widgets::ScrollArea,
         children![
             (GraphToolbar, strip_node()),
             (GraphParameterStrip, strip_node()),
@@ -788,6 +788,7 @@ struct ContactField {
 fn commit_contact(
     change: On<ValueChange<f32>>,
     fields: Query<&ContactField>,
+    edits: NumberEdits,
     mut commands: Commands,
 ) {
     let Ok(field) = fields.get(change.source) else {
@@ -802,12 +803,13 @@ fn commit_contact(
     let old = *side * 100.0;
     commands
         .entity(change.source)
-        .insert(ScrubNumberInputValue::F32(if change.is_final {
+        .insert(NumericValue::F32(if change.is_final {
             old
         } else {
             change.value
         }));
-    if change.is_final && old != change.value {
+    if edits.read(change.source, f64::from(change.value), change.is_final) == NumberEdit::Commit
+        && old != change.value {
         *side = change.value / 100.0;
         commands
             .operator(EditBlendPointOp::ID)
@@ -823,6 +825,7 @@ fn commit_contact(
 fn commit_threshold(
     change: On<ValueChange<f32>>,
     fields: Query<&BlendNumberField>,
+    edits: NumberEdits,
     mut commands: Commands,
 ) {
     let Ok(field) = fields.get(change.source) else {
@@ -832,12 +835,13 @@ fn commit_threshold(
     // duplicate leaves the widget and the undo history where they started.
     commands
         .entity(change.source)
-        .insert(ScrubNumberInputValue::F32(if change.is_final {
+        .insert(NumericValue::F32(if change.is_final {
             field.saved
         } else {
             change.value
         }));
-    if change.is_final && change.value != field.saved {
+    if edits.read(change.source, f64::from(change.value), change.is_final) == NumberEdit::Commit
+        && change.value != field.saved {
         commands
             .operator(EditBlendPointOp::ID)
             .param("name", field.state.clone())

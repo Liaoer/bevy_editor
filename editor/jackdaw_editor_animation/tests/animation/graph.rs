@@ -503,7 +503,7 @@ fn jan_preview_and_game_parameters_drive_the_same_walk_run_pose() {
             .trigger(bevy::ui_widgets::Activate { entity: add });
         app.update();
         app.update();
-        let field = app.world_mut().query_filtered::<(Entity,&ChildOf), With<jackdaw_feathers::number_input::ScrubNumberInputValue>>().iter(app.world())
+        let field = app.world_mut().query_filtered::<(Entity,&ChildOf), With<bevy::ui_widgets::NumericValue>>().iter(app.world())
             .find(|(_,parent)| app.world().get::<Children>(parent.parent()).is_some_and(|children| children.iter().any(|e| app.world().get::<Text>(e).is_some_and(|t| t.0 == clip))))
             .expect("threshold control labelled with its clip").0;
         for is_final in [false, true] {

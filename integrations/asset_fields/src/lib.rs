@@ -145,11 +145,17 @@ pub fn panel<T: AssetForm>(ui: &mut ChildSpawner) {
                     overflow: Overflow::scroll_y(),
                     ..default()
                 },
-                jackdaw_feathers::scroll::scroll_area(),
+                bevy::ui_widgets::ScrollArea,
                 Body::<T>(0, PhantomData),
             ))
             .id();
-        row.spawn(jackdaw_feathers::scroll::scrollbar(body));
+        let parent = row.target_entity();
+        match row.world_mut().spawn_scene(jackdaw_feathers::scroll::scrollbar(body)) {
+            Ok(mut bar) => {
+                bar.insert(ChildOf(parent));
+            }
+            Err(error) => error!("asset fields scrollbar failed to spawn: {error}"),
+        }
     });
 }
 pub fn install<T: AssetForm>(app: &mut App) {

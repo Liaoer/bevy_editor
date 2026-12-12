@@ -316,7 +316,7 @@ pub(super) fn compile(
                     let channel = if id == translation.evaluator_id() {
                         mixed_base.add_curve_to_target(
                             *target,
-                            AnimatableCurve::new(
+                            BlendableCurve::new(
                                 animated_field!(Transform::translation),
                                 ConstantCurve::new(Interval::EVERYWHERE, neutral.translation),
                             ),
@@ -325,7 +325,7 @@ pub(super) fn compile(
                     } else if id == rotation.evaluator_id() {
                         mixed_base.add_curve_to_target(
                             *target,
-                            AnimatableCurve::new(
+                            BlendableCurve::new(
                                 animated_field!(Transform::rotation),
                                 ConstantCurve::new(Interval::EVERYWHERE, neutral.rotation),
                             ),
@@ -334,7 +334,7 @@ pub(super) fn compile(
                     } else {
                         mixed_base.add_curve_to_target(
                             *target,
-                            AnimatableCurve::new(
+                            BlendableCurve::new(
                                 animated_field!(Transform::scale),
                                 ConstantCurve::new(Interval::EVERYWHERE, neutral.scale),
                             ),

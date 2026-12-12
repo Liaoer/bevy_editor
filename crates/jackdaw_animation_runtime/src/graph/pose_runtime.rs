@@ -143,21 +143,21 @@ pub(super) fn compile(
         match axis {
             0 => generated.add_curve_to_target(
                 id,
-                AnimatableCurve::new(
+                BlendableCurve::new(
                     animated_field!(Transform::translation),
                     Position(frame.clone(), i),
                 ),
             ),
             1 => generated.add_curve_to_target(
                 id,
-                AnimatableCurve::new(
+                BlendableCurve::new(
                     animated_field!(Transform::rotation),
                     Orientation(frame.clone(), i),
                 ),
             ),
             _ => generated.add_curve_to_target(
                 id,
-                AnimatableCurve::new(animated_field!(Transform::scale), Scale(frame.clone(), i)),
+                BlendableCurve::new(animated_field!(Transform::scale), Scale(frame.clone(), i)),
             ),
         }
     }
