@@ -106,7 +106,13 @@ pub fn run() -> ExitCode {
         return ExitCode::from(1);
     }
     let rustc = argv.remove(1);
-    let mut rustc_args: Vec<OsString> = argv.split_off(1);
+    let mut rustc_args = match argfile::expand(argv.split_off(1)) {
+        Ok(args) => args,
+        Err(e) => {
+            error!("jackdaw-rustc-wrapper: could not read rustc argument file: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
 
     let log = env::var_os(ENV_LOG).is_some_and(|v| v == "1");
 

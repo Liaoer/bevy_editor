@@ -342,7 +342,10 @@ impl SdkPaths {
     /// Reject a mixed artifact stream before staging changes either SDK directory.
     pub fn check_build_output(&self, messages: &str) -> Result<(), String> {
         let resolve = |path: &std::path::Path| {
-            dunce::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))
+            // Keep Windows verbatim prefixes on both sides, even when only
+            // the artifact (not its profile directory) exceeds MAX_PATH.
+            path.canonicalize()
+                .map_err(|e| format!("{}: {e}", path.display()))
         };
         let target = resolve(self.deps.parent().ok_or("missing target profile")?)?;
         let host = resolve(self.host_deps.parent().ok_or("missing host profile")?)?;
@@ -600,7 +603,12 @@ mod tests {
             sdk.dylib
                 .starts_with(output.join(host_triple()).join("release"))
         );
-        for file in [&sdk.dylib, &sdk.wrapper, &sdk.lockfile] {
+        let long = sdk
+            .deps
+            .join("a".repeat(120))
+            .join("b".repeat(120))
+            .join("lib.rmeta");
+        for file in [&sdk.dylib, &sdk.wrapper, &sdk.lockfile, &long] {
             std::fs::create_dir_all(file.parent().unwrap()).unwrap();
             std::fs::write(file, []).unwrap();
         }
@@ -611,7 +619,7 @@ mod tests {
             .to_string()
         };
         assert!(
-            sdk.check_build_output(&messages(&[&sdk.dylib, &sdk.wrapper]))
+            sdk.check_build_output(&messages(&[&sdk.dylib, &sdk.wrapper, &long]))
                 .is_ok()
         );
         assert!(sdk.check_build_output(&messages(&[&sdk.wrapper])).is_err());

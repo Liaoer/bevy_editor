@@ -14,6 +14,21 @@ use std::path::{Path, PathBuf};
 /// Below the Windows limit with room for quoting and escaping.
 pub(crate) const COMMAND_LINE_LIMIT: usize = 30_000;
 
+/// Cargo can itself spill a long rustc invocation before calling the wrapper.
+/// Expand one level, like rustc, so target detection and extern rewrites see it.
+pub(crate) fn expand(args: Vec<OsString>) -> std::io::Result<Vec<OsString>> {
+    let mut expanded = Vec::with_capacity(args.len());
+    for arg in args {
+        if let Some(path) = arg.to_str().and_then(|a| a.strip_prefix('@')) {
+            let input = std::fs::read_to_string(path)?;
+            expanded.extend(input.lines().map(OsString::from));
+        } else {
+            expanded.push(arg);
+        }
+    }
+    Ok(expanded)
+}
+
 /// An argument file on disk, removed when dropped.
 #[derive(Debug)]
 pub(crate) struct ArgFile(PathBuf);
@@ -91,6 +106,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("scratch dir");
         dir
+    }
+
+    #[test]
+    fn cargo_argument_file_exposes_target_and_externs_before_rewrite() {
+        let dir = scratch("incoming");
+        let path = dir.join("cargo args.txt");
+        let original = args(&["--target", "host", "--extern", "dep=C:/long path/dep.rlib"]);
+        std::fs::write(&path, contents(&original).unwrap()).unwrap();
+        let at = OsString::from(format!("@{}", path.display()));
+        assert_eq!(expand(vec![at.clone()]).unwrap(), original);
+        std::fs::remove_file(path).unwrap();
+        assert!(expand(vec![at]).is_err());
+        std::fs::remove_dir(dir).unwrap();
     }
 
     /// Every argument is counted as quoted and space separated, with its
