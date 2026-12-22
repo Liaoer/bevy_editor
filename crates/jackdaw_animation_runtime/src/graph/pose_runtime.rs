@@ -73,7 +73,6 @@ pub(super) struct Program {
     frame: Frame,
     work: Vec<Vec<Option<Value>>>,
     floats: Vec<f32>,
-    output: BlendNodeIndex,
 }
 
 pub(super) fn compile(
@@ -161,7 +160,6 @@ pub(super) fn compile(
             ),
         }
     }
-    let parent = graph.add_blend(0., graph.root);
     let source_ids = sources.values().map(|(h, _)| h.id()).collect();
     let mut clocks = vec![];
     let mut steps = vec![];
@@ -211,7 +209,7 @@ pub(super) fn compile(
                             .cloned()
                     })
                     .collect();
-                let node = graph.add_clip(handle, 0., parent);
+                let node = graph.add_clip(handle, 0., graph.root);
                 clocks.push(BoundClip {
                     source: c.source.clone(),
                     clip: c.clip.clone(),
@@ -260,7 +258,10 @@ pub(super) fn compile(
         });
     }
     generated.set_duration(clocks.iter().map(|c| c.duration).fold(0., f32::max));
-    let output = graph.add_clip(clips.add(generated), 1., parent);
+    // The program already mixes its inputs. Let AnimationTransitions stop the
+    // generated clip itself. Fading a parent instead would leave live curves
+    // under zero-weight parents, which can blend two rotations with 0 / 0.
+    let output = graph.add_clip(clips.add(generated), 1., graph.root);
     let program = Program {
         channels: lanes
             .iter()
@@ -281,7 +282,6 @@ pub(super) fn compile(
         steps,
         frame,
         rest,
-        output,
     };
     Ok(BoundState {
         program: Some(program),
@@ -289,8 +289,8 @@ pub(super) fn compile(
         plane: None,
         legs: [None; 2],
         gait_phase: None,
-        node: parent,
-        blend: true,
+        node: output,
+        blend: false,
         parameter: String::new(),
         looped: state.looped,
         speed: state.speed,
@@ -500,16 +500,4 @@ pub(crate) fn evaluate(
             }
         }
     }
-}
-
-pub(super) fn start(
-    program: &Program,
-    player: &mut AnimationPlayer,
-    speed: f32,
-    repeat: RepeatAnimation,
-) {
-    player
-        .start(program.output)
-        .set_speed(speed)
-        .set_repeat(repeat);
 }

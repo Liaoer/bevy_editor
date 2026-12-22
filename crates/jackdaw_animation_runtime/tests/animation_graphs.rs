@@ -241,6 +241,110 @@ fn clip_of(app: &App, root: Entity, state: &str) -> Handle<AnimationClip> {
 }
 
 #[test]
+fn three_pose_states_keep_rotations_finite_during_and_after_crossfades() {
+    use jackdaw_animation_runtime::graph::pose::{PoseGraph, PoseNodeKind, PoseSample};
+
+    let mut app = animation_app();
+    let mut def = AnimationGraphDef {
+        entry: "Idle".into(),
+        parameters: vec![AnimationParameterDef {
+            name: "mix".into(),
+            kind: AnimationParameterKind::Float,
+            default: 0.5,
+        }],
+        ..default()
+    };
+    let mut clips = Vec::new();
+    for (name, angle) in [("Idle", 0.0), ("Walk", 0.4), ("Run", 1.2)] {
+        let mut clip = AnimationClip::default();
+        let pose = Quat::from_rotation_x(angle);
+        clip.add_curve_to_target(
+            AnimationTargetId::from_names([Name::new("Armature"), Name::new("Hips")].iter()),
+            BlendableCurve::new(
+                animated_field!(Transform::rotation),
+                BlendableKeyframeCurve::new([(0., pose), (1., pose)]).unwrap(),
+            ),
+        );
+        clips.push((
+            name,
+            app.world_mut()
+                .resource_mut::<Assets<AnimationClip>>()
+                .add(clip),
+        ));
+        let mut state = clip_state(name, name, true);
+        // A shared sample exercises the pose evaluator, not the native single-clip shortcut.
+        let mut graph = PoseGraph {
+            name: name.into(),
+            ..default()
+        };
+        let source = graph.add(
+            PoseNodeKind::Clip(AnimationClipRef {
+                source: "rig.glb".into(),
+                clip: name.into(),
+            }),
+            Vec2::ZERO,
+        );
+        let axis = graph.add(PoseNodeKind::Float("mix".into()), Vec2::ZERO);
+        let mix = graph.add(
+            PoseNodeKind::Blend1d(vec![
+                PoseSample {
+                    port: "a".into(),
+                    ..default()
+                },
+                PoseSample {
+                    port: "b".into(),
+                    position: Vec2::X,
+                    ..default()
+                },
+            ]),
+            Vec2::ZERO,
+        );
+        let output = graph.add(PoseNodeKind::Output, Vec2::ZERO);
+        graph.link(axis, mix, "axis");
+        graph.link(source, mix, "a");
+        graph.link(source, mix, "b");
+        graph.link(mix, output, "pose");
+        def.pose_graphs.push(graph);
+        state.motion = AnimationMotion::PoseGraph(name.into());
+        def.states.push(state);
+        def.parameters.push(AnimationParameterDef {
+            name: name.into(),
+            kind: AnimationParameterKind::Trigger,
+            default: 0.,
+        });
+        def.transitions.push(AnimationTransitionDef {
+            to: name.into(),
+            conditions: triggered_by(name),
+            crossfade_secs: 0.1,
+            ..default()
+        });
+    }
+    let source = source_holding(&mut app, &clips);
+    let root = spawn_graphed_rig(&mut app, def, source);
+    step(&mut app, millis(16));
+    let mut joints = app.world_mut().query::<(Entity, &Name)>();
+    let hip = joints
+        .iter(app.world())
+        .find(|(_, n)| n.as_str() == "Hips")
+        .unwrap()
+        .0;
+    for (next, angle) in [("Walk", 0.4), ("Run", 1.2), ("Idle", 0.), ("Run", 1.2)] {
+        params(&mut app, root).trigger(next);
+        for frame in 0..14 {
+            step(&mut app, millis(16));
+            let q = app.world().get::<Transform>(hip).unwrap().rotation;
+            assert!(
+                q.is_finite() && q.is_normalized(),
+                "{next} frame {frame}: {q:?}"
+            );
+        }
+        assert_eq!(playing_state(&app, root), next);
+        let actual = app.world().get::<Transform>(hip).unwrap().rotation;
+        assert!(actual.angle_between(Quat::from_rotation_x(angle)) < 0.002);
+    }
+}
+
+#[test]
 fn a_float_sweep_hands_the_blend_from_idle_to_run() {
     let mut app = animation_app();
     let idle = sliding_clip(&mut app, &["Armature", "Hips"]);
@@ -850,6 +954,47 @@ fn a_crossfade_hands_the_pose_over_and_leaves_no_weight_on_the_state_it_left() {
         "and once the fade has run out the state it left is worth nothing"
     );
     assert_eq!(clip_weight(&app, root, &walk), 1.0);
+}
+
+#[test]
+fn a_layout_only_reload_keeps_a_plain_state_machine_running() {
+    let mut app = animation_app();
+    let idle = sliding_clip(&mut app, &["Armature", "Hips"]);
+    let source = source_holding(&mut app, &[("Idle", idle)]);
+    let def = AnimationGraphDef {
+        states: vec![clip_state("idle", "Idle", true)],
+        entry: "idle".into(),
+        ..default()
+    };
+    let rig = spawn_graphed_rig(&mut app, def, source);
+    for _ in 0..6 {
+        step(&mut app, millis(30));
+    }
+    let world = app.world_mut();
+    let compiled = world.get::<AnimationGraphBound>(rig).unwrap().graph.clone();
+    let elapsed = world.get::<AnimationGraphPlayback>(rig).unwrap().since_secs;
+    let graph = world.get::<AnimationGraphSource>(rig).unwrap().0.clone();
+    world
+        .resource_mut::<Assets<AnimationGraphAsset>>()
+        .get_mut(&graph)
+        .unwrap()
+        .def
+        .states[0]
+        .position += Vec2::X;
+    for _ in 0..4 {
+        step(&mut app, millis(30));
+    }
+    assert_eq!(
+        app.world().get::<AnimationGraphBound>(rig).unwrap().graph,
+        compiled
+    );
+    assert!(
+        app.world()
+            .get::<AnimationGraphPlayback>(rig)
+            .unwrap()
+            .since_secs
+            > elapsed
+    );
 }
 
 #[test]

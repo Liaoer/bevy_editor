@@ -120,8 +120,8 @@ pub fn highlight_of(playback: &AnimationGraphPlayback) -> GraphHighlight {
 /// The entity the open graph previews on.
 ///
 /// The selection wins when it plays this graph, so a scene holding several
-/// rigs follows the one being worked on; otherwise the first entity playing it
-/// stands in, which is what a scene with one rig wants.
+/// rigs follows the one being worked on. Use a stable fallback because swapping
+/// a draft changes archetypes and can reorder the query on the next frame.
 pub fn graph_preview_target(world: &mut World) -> Option<Entity> {
     let path = world.resource::<AnimationGraphDoc>().path.clone()?;
     let selected = world
@@ -136,14 +136,9 @@ pub(super) fn choose_preview<'a>(
     selected: Option<Entity>,
     path: &str,
 ) -> Option<Entity> {
-    let mut first = None;
-    for (entity, _) in rigs.filter(|(_, r)| r.path == path) {
-        if Some(entity) == selected {
-            return Some(entity);
-        }
-        first.get_or_insert(entity);
-    }
-    first
+    rigs.filter(|(_, r)| r.path == path)
+        .map(|(entity, _)| entity)
+        .min_by_key(|&entity| (Some(entity) != selected, entity))
 }
 
 /// Builds the Graph window: a toolbar over a parameter strip, a state strip
@@ -1268,7 +1263,9 @@ fn update_transition_labels(
 /// Light the state the rig is in and the transition still running.
 fn light_running_state(
     doc: Res<AnimationGraphDoc>,
-    playbacks: Query<(&AnimationGraphRef, &AnimationGraphPlayback)>,
+    selection: Res<jackdaw_editor_core::selection::Selection>,
+    rigs: Query<(Entity, &AnimationGraphRef)>,
+    playbacks: Query<&AnimationGraphPlayback>,
     states: Query<&GraphStateNode>,
     mut views: Query<(&GraphNodeView, &mut BackgroundColor)>,
     wires: Query<&Connection>,
@@ -1277,10 +1274,9 @@ fn light_running_state(
     let Some(path) = doc.path.clone() else {
         return;
     };
-    let running = playbacks
-        .iter()
-        .find(|(reference, _)| reference.path == path)
-        .map(|(_, playback)| highlight_of(playback))
+    let running = choose_preview(rigs.iter(), selection.primary(), &path)
+        .and_then(|entity| playbacks.get(entity).ok())
+        .map(highlight_of)
         .unwrap_or_default();
     for (view, mut background) in &mut views {
         let lit = states
@@ -1339,7 +1335,7 @@ pub(super) fn plugin(app: &mut App) {
             (
                 crate::graph_doc::read_canvas_back,
                 crate::graph_doc::reconcile_canvas,
-                crate::pose_editor::sync,
+                crate::pose_editor::sync.after(jackdaw_animation_runtime::AnimationSetSystems),
                 toggle_pose_inspector,
                 build_graph_canvas,
                 update_graph_toolbar,
@@ -1361,6 +1357,26 @@ pub(super) fn plugin(app: &mut App) {
 mod tests {
     use super::*;
     use jackdaw_animation_runtime::AnimationGraphTransition;
+
+    #[test]
+    fn preview_selection_is_independent_of_archetype_order() {
+        let mut world = World::new();
+        let [a, b, other] = std::array::from_fn(|_| world.spawn_empty().id());
+        let graph = AnimationGraphRef {
+            path: "walk.bsn".into(),
+            ..default()
+        };
+        let choose = |order: [Entity; 2], selected| {
+            choose_preview(
+                order.into_iter().map(|e| (e, &graph)),
+                selected,
+                &graph.path,
+            )
+        };
+        assert_eq!(choose([a, b], None), choose([b, a], Some(other)));
+        assert_eq!(choose([a, b], Some(b)), Some(b));
+        assert_eq!(choose([b, a], Some(a)), Some(a));
+    }
 
     #[test]
     fn the_highlight_names_the_state_the_rig_is_in() {

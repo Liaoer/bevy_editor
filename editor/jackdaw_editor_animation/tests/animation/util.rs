@@ -26,11 +26,14 @@ fn isolate_config_dir() {
 
 /// The editor with the animation editor, past its startup frame.
 pub fn editor_test_app() -> App {
+    editor_test_app_with_assets(&workspace_root().join("assets"))
+}
+
+pub fn editor_test_app_with_assets(assets: &std::path::Path) -> App {
     run_from_workspace_root();
     isolate_config_dir();
     jackdaw_editor_core::project::set_open_project_assets_dir(None);
-    let assets = workspace_root().join("assets");
-    jackdaw_editor_core::testing::editor_test_app_with(Some(&assets), |app| {
+    jackdaw_editor_core::testing::editor_test_app_with(Some(assets), |app| {
         app.add_plugins(jackdaw_editor_animation::AnimationEditorPlugin);
     })
 }

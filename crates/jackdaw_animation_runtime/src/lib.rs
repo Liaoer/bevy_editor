@@ -215,6 +215,7 @@ impl Plugin for AnimationRuntimePlugin {
             .add_systems(
                 Update,
                 (
+                    graph::resolve_graph_sources,
                     graph::rebind_edited_graphs,
                     graph::bind_animation_graphs,
                     graph::advance_animation_graphs,

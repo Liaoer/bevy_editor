@@ -151,6 +151,102 @@ fn settle(app: &mut App, rigs: &[Entity]) {
     }
     app.update();
 }
+fn file_editor() -> (App, tempfile::TempDir) {
+    let project = tempfile::tempdir().unwrap();
+    fixture(project.path());
+    let app = util::editor_test_app_with_assets(&project.path().join("assets"));
+    (super::start_editor(app, &project), project)
+}
+
+fn graph_source(app: &App, rig: Entity) -> Handle<AnimationGraphAsset> {
+    app.world()
+        .get::<AnimationGraphSource>(rig)
+        .unwrap()
+        .0
+        .clone()
+}
+
+fn loaded_graph(app: &App, rig: Entity) -> &AnimationGraphDef {
+    &app.world()
+        .resource::<Assets<AnimationGraphAsset>>()
+        .get(&graph_source(app, rig))
+        .unwrap()
+        .def
+}
+
+#[test]
+fn reassigning_then_saving_does_not_overwrite_the_previous_graph() {
+    let (mut app, project) = file_editor();
+    let a = spawn(&mut app, GRAPH, None);
+    let b = spawn(&mut app, GRAPH, None);
+    settle(&mut app, &[a, b]);
+    let original = loaded_graph(&app, a).clone();
+    assert_eq!(graph_source(&app, a), graph_source(&app, b));
+    let file = project.path().join("assets").join(GRAPH);
+    let before = std::fs::read(&file).unwrap();
+    jackdaw_api_internal::selection::select_only(app.world_mut(), b);
+    // Mirror the field edit made by animation.graph.assign (also used by undo).
+    app.world_mut()
+        .get_mut::<AnimationGraphRef>(b)
+        .unwrap()
+        .path = LINE_GRAPH.into();
+    call(
+        &mut app,
+        "animation.graph.open",
+        &[("path", LINE_GRAPH.into())],
+    );
+    settle(&mut app, &[a, b]);
+    call(
+        &mut app,
+        "animation.graph.set_state",
+        &[("name", "WalkRunTyping".into()), ("speed", 2.0.into())],
+    );
+    call(&mut app, "animation.graph.save", &[]);
+    settle(&mut app, &[a, b]);
+    assert_eq!(*loaded_graph(&app, a), original);
+    assert_eq!(std::fs::read(file).unwrap(), before);
+    assert_eq!(loaded_graph(&app, b).entry, "WalkRunTyping");
+    assert_eq!(loaded_graph(&app, b).states[0].speed, 2.0);
+    assert_ne!(graph_source(&app, a), graph_source(&app, b));
+}
+
+#[test]
+fn saving_a_plain_bsn_updates_every_loaded_copy_but_only_after_save() {
+    let (mut app, project) = file_editor();
+    let path = "animation/alias.bsn";
+    let assets = project.path().join("assets");
+    std::fs::copy(assets.join(GRAPH), assets.join(path)).unwrap();
+    let a = spawn(&mut app, path, None);
+    let b = spawn(&mut app, path, None);
+    settle(&mut app, &[a, b]);
+    let first = graph_source(&app, a);
+    let second = graph_source(&app, b);
+    assert_ne!(first, second);
+    call(&mut app, "animation.graph.open", &[("path", path.into())]);
+    jackdaw_api_internal::selection::select_only(app.world_mut(), a);
+    call(
+        &mut app,
+        "animation.graph.set_state",
+        &[("name", "WalkTyping".into()), ("speed", 2.0.into())],
+    );
+    assert_eq!(loaded_graph(&app, a).states[0].speed, 2.0);
+    assert_eq!(loaded_graph(&app, b).states[0].speed, 1.0);
+    call(&mut app, "animation.graph.save", &[]);
+    assert_eq!(graph_source(&app, a), first);
+    assert_eq!(graph_source(&app, b), second);
+    assert_eq!(loaded_graph(&app, b).states[0].speed, 2.0);
+    // Save without an active draft, as when the canvas has closed.
+    app.world_mut()
+        .resource_mut::<AnimationGraphDoc>()
+        .def
+        .states[0]
+        .speed = 3.0;
+    jackdaw_editor_animation::graph_doc::write_graph_file(app.world_mut()).unwrap();
+    for rig in [a, b] {
+        assert_eq!(loaded_graph(&app, rig).states[0].speed, 3.0);
+    }
+}
+
 fn bones(app: &App, rig: Entity) -> BTreeMap<String, (Entity, bool)> {
     let w = app.world();
     let root = w.get::<AnimationGraphBound>(rig).unwrap().player;

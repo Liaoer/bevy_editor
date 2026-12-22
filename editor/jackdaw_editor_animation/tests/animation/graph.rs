@@ -20,7 +20,11 @@ use jackdaw_scene_types::PropertyValue;
 fn editor_in_a_fresh_project() -> (App, tempfile::TempDir) {
     let project = tempfile::tempdir().expect("a project directory");
     std::fs::create_dir_all(project.path().join("assets")).expect("an assets directory");
-    let mut app = util::editor_test_app();
+    let app = util::editor_test_app();
+    (start_editor(app, &project), project)
+}
+
+fn start_editor(mut app: App, project: &tempfile::TempDir) -> App {
     app.world_mut()
         .insert_resource(jackdaw_editor_core::project::ProjectRoot {
             root: project.path().to_path_buf(),
@@ -30,7 +34,7 @@ fn editor_in_a_fresh_project() -> (App, tempfile::TempDir) {
         .resource_mut::<NextState<jackdaw_editor_core::AppState>>()
         .set(jackdaw_editor_core::AppState::Editor);
     app.update();
-    (app, project)
+    app
 }
 
 #[track_caller]
@@ -285,6 +289,88 @@ fn a_parameter_written_in_the_window_reaches_the_rig_being_previewed() {
             .float("speed"),
         0.0
     );
+}
+
+#[test]
+fn both_canvases_preview_one_private_draft_until_save_or_reload() {
+    use jackdaw_animation_runtime::{AnimationGraphAsset, AnimationGraphSource};
+
+    let (mut app, project) = editor_in_a_fresh_project();
+    author_a_locomotion_graph(&mut app);
+    call(&mut app, "animation.graph.save", &[]);
+    let path = "animation/locomotion.animgraph.bsn";
+    let saved = saved_graph(&app, &project);
+    let original = app
+        .world_mut()
+        .resource_mut::<Assets<AnimationGraphAsset>>()
+        .add(AnimationGraphAsset { def: saved.clone() });
+    let [rig, other] = ["Rig", "Other"].map(|name| {
+        app.world_mut()
+            .spawn((
+                Name::new(name),
+                AnimationGraphRef {
+                    path: path.into(),
+                    ..default()
+                },
+                AnimationGraphSource(original.clone()),
+            ))
+            .id()
+    });
+    let source = |app: &App, e| {
+        app.world()
+            .get::<AnimationGraphSource>(e)
+            .unwrap()
+            .0
+            .clone()
+    };
+    let definition = |app: &App, e| {
+        app.world()
+            .resource::<Assets<AnimationGraphAsset>>()
+            .get(&source(app, e))
+            .unwrap()
+            .def
+            .clone()
+    };
+    jackdaw_api_internal::selection::select_only(app.world_mut(), rig);
+    let edit_speed = |app: &mut App, speed| {
+        call(
+            app,
+            "animation.graph.set_state",
+            &[
+                ("name", "run".into()),
+                ("speed", PropertyValue::Float(speed)),
+            ],
+        );
+    };
+    edit_speed(&mut app, 2.0);
+    let draft = source(&app, rig);
+    assert_ne!(draft, original);
+    assert_eq!(definition(&app, rig).states[1].speed, 2.0);
+    assert_eq!(definition(&app, other), saved);
+    call(&mut app, "animation.pose.edit", &[("state", "run".into())]);
+    edit_speed(&mut app, 2.5);
+    call(
+        &mut app,
+        "animation.pose.edit",
+        &[("action", "back".into())],
+    );
+    assert_eq!(source(&app, rig), draft);
+    assert_eq!(definition(&app, rig).states[1].speed, 2.5);
+    assert_eq!(saved_graph(&app, &project), saved);
+    jackdaw_api_internal::selection::select_only(app.world_mut(), other);
+    app.update();
+    assert_eq!(source(&app, rig), original);
+    assert_eq!(definition(&app, other).states[1].speed, 2.5);
+    call(&mut app, "animation.graph.save", &[]);
+    assert_eq!(source(&app, other), original);
+    let published = saved_graph(&app, &project);
+    assert_eq!(definition(&app, rig), published);
+    assert_eq!(published.states[1].speed, 2.5);
+    edit_speed(&mut app, 3.0);
+    assert_eq!(definition(&app, other).states[1].speed, 3.0);
+    call(&mut app, "animation.graph.open", &[("path", path.into())]);
+    assert_eq!(source(&app, other), original);
+    assert_eq!(definition(&app, other), published);
 }
 
 #[test]

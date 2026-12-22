@@ -8,14 +8,15 @@
 //! read back into the definition under whatever the node canvas already put in
 //! the undo history.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use bevy::prelude::*;
 use bevy::reflect::TypeRegistry;
 use jackdaw_animation_runtime::{
-    AnimationClipRef, AnimationGraphDef, AnimationGraphState, AnimationMotion,
-    AnimationParameterDef, AnimationTransitionDef, parse_animation_graph,
+    AnimationClipRef, AnimationGraphAsset, AnimationGraphDef, AnimationGraphState, AnimationMotion,
+    AnimationParameterDef, AnimationTransitionDef, graph::AnimationGraphFile,
+    parse_animation_graph,
 };
 use jackdaw_bsn::{BsnPatches, SceneBsnAst, component_to_bsn_patch, emit_scene};
 use jackdaw_commands::{CommandHistory, EditorCommand};
@@ -272,7 +273,36 @@ pub fn write_graph_file(world: &mut World) -> Option<PathBuf> {
         return None;
     }
     world.resource_mut::<AnimationGraphDoc>().dirty = false;
+    publish_saved_graph(world, path);
     Some(file)
+}
+
+// A watcher is optional. Use the actual file each rig loaded, never its
+// current draft or a reference that may have just been reassigned.
+fn publish_saved_graph(world: &mut World, path: String) {
+    let mut ids: HashSet<_> = world
+        .query::<&AnimationGraphFile>()
+        .iter(world)
+        .filter_map(|file| file.asset_for(&path))
+        .collect();
+    if let Some(handle) = world
+        .get_resource::<AssetServer>()
+        .and_then(|server| server.get_handle::<AnimationGraphAsset>(path))
+    {
+        ids.insert(handle.id());
+    }
+    if ids.is_empty() {
+        return;
+    }
+    let def = world.resource::<AnimationGraphDoc>().def.clone();
+    let mut assets = world.resource_mut::<Assets<AnimationGraphAsset>>();
+    for id in ids {
+        if assets.get(id).is_some_and(|asset| asset.def != def)
+            && let Some(mut asset) = assets.get_mut(id)
+        {
+            asset.def.clone_from(&def);
+        }
+    }
 }
 
 /// Open a graph file on the canvas.

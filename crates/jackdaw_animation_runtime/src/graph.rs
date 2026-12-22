@@ -366,6 +366,21 @@ pub struct AnimationGraphSource(
     pub Handle<AnimationGraphAsset>,
 );
 
+/// The file-backed source of a rig, independent of any temporary preview.
+/// Graphs loaded through `add_async` do not carry a path on their handle.
+#[derive(Component)]
+pub struct AnimationGraphFile {
+    path: String,
+    asset: AssetId<AnimationGraphAsset>,
+}
+
+impl AnimationGraphFile {
+    /// Return the original asset only for the file it was loaded from.
+    pub fn asset_for(&self, path: &str) -> Option<AssetId<AnimationGraphAsset>> {
+        (self.path == path).then_some(self.asset)
+    }
+}
+
 /// The parameters steering an entity's animation graph.
 ///
 /// This is the whole of what game code writes: it names parameters, never
@@ -511,10 +526,10 @@ struct BoundState {
 #[derive(Component, Debug)]
 pub struct AnimationGraphBound {
     overlay_diagnostics: HashMap<String, String>,
-    // Retained only across a broken layer and its repair. Other authored
-    // edits still go through a full compilation with the new definition.
-    repair_definition: Option<Box<AnimationGraphDef>>,
-    pose_definition: Option<Box<AnimationGraphDef>>,
+    // A layout-only save or file-watcher reload must preserve the playing
+    // state and clocks, including on graphs with no pose nodes.
+    definition: Box<AnimationGraphDef>,
+    can_repair: bool,
     plant: Option<foot_lock::Plant>,
     /// The skeleton root, which carries the [`AnimationPlayer`].
     pub player: Entity,
@@ -529,8 +544,12 @@ pub struct AnimationGraphBound {
 }
 
 impl AnimationGraphBound {
+    fn repair_definition(&self) -> Option<&AnimationGraphDef> {
+        self.can_repair.then_some(self.definition.as_ref())
+    }
+
     fn is_subtree_repair(&self, def: &AnimationGraphDef) -> bool {
-        let Some(before) = self.repair_definition.as_deref() else {
+        let Some(before) = self.repair_definition() else {
             return false;
         };
         if before == def {
@@ -941,6 +960,68 @@ pub(crate) struct AnimationGraphUnread;
 #[derive(Component)]
 pub(crate) struct RefreshGraphClips;
 
+/// Resolve the file before binding. An inspector edit, undo or reassignment
+/// can change the reference while the old graph is already playing.
+pub(crate) fn resolve_graph_sources(
+    mut commands: Commands,
+    server: Res<AssetServer>,
+    registry: Res<AppTypeRegistry>,
+    rigs: Query<
+        (
+            Entity,
+            &AnimationGraphRef,
+            Option<&AnimationGraphFile>,
+            Option<&AnimationGraphSource>,
+        ),
+        Or<(
+            Changed<AnimationGraphRef>,
+            Without<AnimationGraphSource>,
+            Without<AnimationGraphFile>,
+        )>,
+    >,
+) {
+    for (entity, reference, file, source) in &rigs {
+        let path = &reference.path;
+        if file.is_some_and(|f| f.path == *path) && source.is_some() {
+            continue;
+        }
+        if file.is_some() {
+            commands.entity(entity).remove::<(
+                AnimationGraphBound,
+                AnimationGraphPlayback,
+                AnimationSources,
+                AnimationGraphUnread,
+                RefreshGraphClips,
+                AnimationGraphFile,
+                AnimationGraphSource,
+            )>();
+        }
+        if path.is_empty() {
+            continue;
+        }
+        // Respect a graph supplied by the caller at spawn. Never infer a
+        // changed reference's source from the previous file or its draft.
+        let handle = match source {
+            Some(s)
+                if file.is_none() && s.0.path().is_none_or(|p| p == &AssetPath::parse(path)) =>
+            {
+                s.0.clone()
+            }
+            _ => {
+                let h = load_animation_graph(&server, &registry.0, path);
+                commands
+                    .entity(entity)
+                    .insert(AnimationGraphSource(h.clone()));
+                h
+            }
+        };
+        commands.entity(entity).insert(AnimationGraphFile {
+            path: path.clone(),
+            asset: handle.id(),
+        });
+    }
+}
+
 /// Compiles every graph whose asset, clips and skeleton have all arrived.
 ///
 /// Retried each frame rather than run on insertion, because the asset and the
@@ -948,7 +1029,6 @@ pub(crate) struct RefreshGraphClips;
 pub(crate) fn bind_animation_graphs(
     mut commands: Commands,
     asset_server: Res<AssetServer>,
-    registry: Res<AppTypeRegistry>,
     assets: Res<Assets<AnimationGraphAsset>>,
     gltfs: Res<Assets<Gltf>>,
     mut clips: ResMut<Assets<AnimationClip>>,
@@ -960,7 +1040,7 @@ pub(crate) fn bind_animation_graphs(
         (
             Entity,
             &AnimationGraphRef,
-            Option<&AnimationGraphSource>,
+            &AnimationGraphSource,
             Option<&AnimationSources>,
             Option<&AnimationParams>,
             Option<&AnimationGraphUnread>,
@@ -979,16 +1059,6 @@ pub(crate) fn bind_animation_graphs(
         if graph_ref.path.is_empty() {
             continue;
         }
-        let Some(source) = source else {
-            commands
-                .entity(entity)
-                .insert(AnimationGraphSource(load_animation_graph(
-                    &asset_server,
-                    &registry.0,
-                    &graph_ref.path,
-                )));
-            continue;
-        };
         let Some(def) = assets.get(&source.0).map(|asset| &asset.def) else {
             if unread.is_none() && asset_server.load_state(&source.0).is_failed() {
                 warn!("animation graph `{}` could not be read", graph_ref.path);
@@ -1182,13 +1252,10 @@ pub(crate) fn bind_animation_graphs(
                 graph_events.write(AssetEvent::Modified {
                     id: previous.graph.id(),
                 });
-                previous.pose_definition =
-                    (!def.pose_graphs.is_empty()).then(|| Box::new(def.clone()));
+                previous.definition.as_mut().clone_from(def);
                 previous.states = states;
                 previous.overlay_diagnostics = overlay_diagnostics;
-                if dormant || previous.repair_definition.is_some() {
-                    previous.repair_definition = Some(Box::new(def.clone()));
-                }
+                previous.can_repair |= dormant;
                 continue;
             }
         }
@@ -1255,8 +1322,8 @@ pub(crate) fn bind_animation_graphs(
             },
             AnimationGraphBound {
                 overlay_diagnostics,
-                pose_definition: (!def.pose_graphs.is_empty()).then(|| Box::new(def.clone())),
-                repair_definition: dormant.then(|| Box::new(def.clone())),
+                definition: Box::new(def.clone()),
+                can_repair: dormant,
                 plant: None,
                 player: root,
                 graph,
@@ -1382,10 +1449,9 @@ pub(crate) fn rebind_edited_graphs(
             && !layer_clip_changed
             && !layer_file_changed
             && !program_changed
-            && let Some(before) = bound.pose_definition.as_deref()
             && assets
                 .get(&source.0)
-                .is_some_and(|a| before.same_playback_as(&a.def))
+                .is_some_and(|a| bound.definition.same_playback_as(&a.def))
         {
             continue;
         }
@@ -1732,8 +1798,7 @@ fn enter_state(
     } else {
         RepeatAnimation::Never
     };
-    if let Some(program) = &bound.program {
-        pose_runtime::start(program, player, bound.speed, repeat);
+    if bound.program.is_some() {
         for clip in &bound.clips {
             player
                 .start(clip.node)
@@ -1882,9 +1947,6 @@ fn write_weights(
                 .animation(state.node)
                 .map_or(0.0, ActiveAnimation::weight),
         ));
-        if state.program.is_some() {
-            continue;
-        }
         let parameter = params.float(&state.parameter);
         let layer_weight = state.overlay.as_mut().map_or(0.0, |layer| {
             let requested = layer

@@ -271,7 +271,7 @@ fn renamed_dormant_subtree(
     if parent != next_parent || old_name == new_name {
         return false;
     }
-    let Some(def) = &bound.repair_definition else {
+    let Some(def) = bound.repair_definition() else {
         return false;
     };
     let missing_path = from
