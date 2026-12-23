@@ -17,6 +17,10 @@ pub trait AssetForm: Send + Sync + 'static {
     fn change(text: &str, key: &str, value: &str) -> Result<String, String>;
     fn preview(text: &str) -> Result<String, String>;
     fn accepts(path: &Path) -> bool;
+    /// Check project-specific constraints on save, while allowing incomplete edits in memory.
+    fn validate_save(_path: &Path, _draft: &str) -> Result<(), String> {
+        Ok(())
+    }
 }
 #[derive(Resource)]
 pub struct Form<T: AssetForm> {
@@ -112,6 +116,7 @@ pub fn save<T: AssetForm>(w: &mut World) -> Result<(), String> {
     }
     T::fields(&s.draft)?;
     if s.draft != s.baseline {
+        T::validate_save(path, &s.draft)?;
         write_atomic(path, s.draft.as_bytes()).map_err(|e| e.to_string())?;
         s.baseline = s.draft.clone();
     }
