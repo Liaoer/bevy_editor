@@ -24,13 +24,13 @@ pub mod build_source;
 pub mod build_tools;
 pub mod cargo_meta;
 pub mod detect;
+pub mod legacy_schema;
 pub mod linkage;
 pub mod modules;
 pub mod plan;
 pub mod project_manifest;
 pub mod runtime_wiring;
 pub mod sdk_paths;
-pub mod legacy_schema;
 pub mod shim;
 pub mod windows_crate;
 

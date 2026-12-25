@@ -407,7 +407,7 @@ debug=0
     fresh.functions = old.functions;
     fresh.project_crates = old.project_crates;
     if !fresh.project_crates.contains(&info.crate_name) {
-        fresh.project_crates.push(info.crate_name)
+        fresh.project_crates.push(info.crate_name);
     }
     if SourceScan::default()
         .fingerprint(root)
