@@ -5,6 +5,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use jackdaw_env::user_toolchain_command;
 use serde::Deserialize;
@@ -16,12 +17,25 @@ const ENGINE_REPOSITORIES: [&str; 2] = [
     "https://github.com/jbuehler23/jackdaw",
 ];
 
+// Package selection and the locked graph must see the same project configuration
+// as the build. In particular an editor launched by Cargo may have its own cache.
+fn metadata_command(root: &Path) -> Command {
+    let mut command = user_toolchain_command("cargo");
+    crate::binary::detach_from_host_build(&mut command);
+    command
+        .current_dir(root)
+        .args(["metadata", "--format-version", "1"]);
+    command
+}
+
 /// A project's cargo metadata: packages and their targets.
 #[derive(Deserialize)]
 pub struct CargoMeta {
     packages: Vec<MetaPackage>,
     #[serde(default)]
     workspace_root: String,
+    #[serde(default)]
+    build_directory: Option<PathBuf>,
     #[serde(default)]
     workspace_members: Vec<String>,
     /// The dependency graph, absent from `--no-deps` output.
@@ -199,6 +213,12 @@ impl CargoMeta {
         serde_json::from_str(json)
     }
 
+    // Older Cargo versions omit this field. Do not guess from target_directory:
+    // the project may have configured a separate intermediate directory.
+    pub(crate) fn into_build_directory(self) -> Option<PathBuf> {
+        self.build_directory.filter(|path| path.is_absolute())
+    }
+
     /// Run `cargo metadata --no-deps` in `project_dir`.
     pub fn load(project_dir: &Path) -> Option<Self> {
         Self::load_or_error(project_dir).ok()
@@ -208,9 +228,8 @@ impl CargoMeta {
     /// `None` when the lockfile is missing or out of date, or a package the graph
     /// needs cannot be fetched. May download packages a build does not need.
     fn load_resolved(project_dir: &Path) -> Option<Self> {
-        let out = user_toolchain_command("cargo")
-            .current_dir(project_dir)
-            .args(["metadata", "--locked", "--format-version", "1"])
+        let out = metadata_command(project_dir)
+            .arg("--locked")
             .output()
             .ok()?;
         if !out.status.success() {
@@ -227,9 +246,8 @@ impl CargoMeta {
             root: project_dir.to_path_buf(),
             detail,
         };
-        let out = user_toolchain_command("cargo")
-            .current_dir(project_dir)
-            .args(["metadata", "--no-deps", "--format-version", "1"])
+        let out = metadata_command(project_dir)
+            .arg("--no-deps")
             .output()
             .map_err(|e| fail(format!("could not run cargo: {e}")))?;
         if !out.status.success() {
@@ -438,22 +456,15 @@ pub fn resolve_project_package(
 pub(crate) fn check_native_pie_bevy_020(
     root: &Path,
     manifest: &crate::project_manifest::ProjectManifest,
-) -> Result<(), String> {
+) -> Result<Option<PathBuf>, String> {
     let selected = resolve_project_package(root, manifest.package.as_deref())
         .map_err(|error| error.to_string())?;
     if !selected.has_bin {
         return Err("native PIE requires a game binary".into());
     }
 
-    let mut command = user_toolchain_command("cargo");
-    command.current_dir(&selected.dir).args([
-        "metadata",
-        "--locked",
-        "--format-version",
-        "1",
-        "--filter-platform",
-        jackdaw_env::HOST_TRIPLE,
-    ]);
+    let mut command = metadata_command(&selected.dir);
+    command.args(["--locked", "--filter-platform", jackdaw_env::HOST_TRIPLE]);
     manifest.apply_native_pie_features(&mut command);
     let output = command
         .output()
@@ -551,7 +562,7 @@ pub(crate) fn check_native_pie_bevy_020(
             ));
         }
     }
-    Ok(())
+    Ok(meta.into_build_directory())
 }
 
 /// The crates holding the code of the project at `root`, whose game is
@@ -585,9 +596,7 @@ pub fn workspace_crates(root: &Path, game_package: &str, game_crate: &str) -> Ve
 /// finds the package, this one does the version solving, which is where an
 /// unpublished or mistyped requirement surfaces.
 pub fn resolve_dependencies(root: &Path) -> Result<(), String> {
-    let output = user_toolchain_command("cargo")
-        .current_dir(root)
-        .args(["metadata", "--format-version", "1"])
+    let output = metadata_command(root)
         .output()
         .map_err(|error| format!("could not run cargo: {error}"))?;
     if output.status.success() {
@@ -665,6 +674,33 @@ mod tests {
 
     fn meta(json: &str) -> CargoMeta {
         CargoMeta::parse(json).expect("metadata parses")
+    }
+
+    #[test]
+    fn missing_or_relative_build_directories_do_not_enable_cache_sharing() {
+        for json in [
+            r#"{"packages":[],"target_directory":"/target"}"#,
+            r#"{"packages":[],"build_directory":"relative"}"#,
+            r#"{"packages":[],"build_directory":null}"#,
+        ] {
+            assert_eq!(meta(json).into_build_directory(), None);
+        }
+    }
+
+    #[test]
+    fn project_metadata_drops_editor_cache_overrides() {
+        let command = metadata_command(Path::new("."));
+        for key in [
+            "CARGO_BUILD_BUILD_DIR",
+            "CARGO_TARGET_DIR",
+            "CARGO_BUILD_TARGET_DIR",
+        ] {
+            assert!(
+                command
+                    .get_envs()
+                    .any(|(name, value)| name == key && value.is_none())
+            );
+        }
     }
 
     fn crates_of_game(packages: &[(&str, &str, &[&str], bool)]) -> Vec<String> {

@@ -158,15 +158,13 @@ pub fn build_project_binary_cancellable(
     let target_dir = game_target_dir(jackdaw_dir);
     let root = jackdaw_dir.parent().unwrap_or(&spec.project_root);
     let manifest = ProjectManifest::read_checked(root).map_err(io::Error::other)?;
-    let inherited_target = if manifest.native_pie {
-        // A direct editor launch uses the project's private game target. Only
-        // an explicitly managed launch may share its Cargo target with Play.
+    let (inherited_target, build_dir) = if manifest.native_pie {
         let target = inherited_game_target()?;
-        crate::project_manifest::check_native_pie_admission(root, &manifest)
+        let cache = crate::project_manifest::native_pie_build_directory(root, &manifest)
             .map_err(io::Error::other)?;
-        target
+        (target, cache)
     } else {
-        None
+        (None, None)
     };
     report(BuildEvent::Log(format!(
         "building {} as a cargo binary in {}, into {}",
@@ -197,6 +195,13 @@ pub fn build_project_binary_cancellable(
         load,
         inherited_target.is_some(),
         &manifest,
+    );
+    configure_game_cache(
+        &mut command,
+        &manifest,
+        inherited_target.is_some(),
+        build_dir.as_deref(),
+        report,
     );
     let binary = compile_binary(
         &mut command,
@@ -418,6 +423,30 @@ fn game_build_command(
         manifest.apply_native_pie_features(&mut command);
     }
     command
+}
+
+/// Only a native, opt-in build without a managed target may borrow the
+/// game's intermediates. The Play executable still has a private output path.
+fn configure_game_cache(
+    command: &mut Command,
+    manifest: &ProjectManifest,
+    inherit_target: bool,
+    build_dir: Option<&Path>,
+    report: &mut dyn FnMut(BuildEvent),
+) {
+    if manifest.share_cargo_cache && manifest.native_pie && !inherit_target {
+        if let Some(cache) = build_dir {
+            report(BuildEvent::Log(format!(
+                "sharing Cargo build cache in {}",
+                cache.display()
+            )));
+            command.env("CARGO_BUILD_BUILD_DIR", cache);
+        } else {
+            report(BuildEvent::Log(
+                "Cargo did not report a build directory, using the private Play cache".into(),
+            ));
+        }
+    }
 }
 
 fn game_build_command_with(
@@ -734,6 +763,7 @@ const HOST_BUILD_VARS: &[&str] = &[
     "CARGO_TARGET_DIR",
     "CARGO_BUILD_TARGET",
     "CARGO_BUILD_TARGET_DIR",
+    "CARGO_BUILD_BUILD_DIR",
     "CARGO_MANIFEST_DIR",
     "CARGO_MANIFEST_PATH",
     "CARGO_CRATE_NAME",
@@ -981,6 +1011,7 @@ mod tests {
         assert!(is_host_build_var("RUSTUP_TOOLCHAIN"));
         assert!(is_host_build_var("CARGO_MANIFEST_DIR"));
         assert!(is_host_build_var("CARGO_TARGET_DIR"));
+        assert!(is_host_build_var("CARGO_BUILD_BUILD_DIR"));
         assert!(is_host_build_var("CARGO_PKG_VERSION"));
         assert!(is_host_build_var("CARGO_FEATURE_DEFAULT"));
     }
@@ -1209,6 +1240,127 @@ mod tests {
             toolchain,
             [(std::ffi::OsStr::new("RUSTUP_TOOLCHAIN"), None)],
             "the editor's toolchain must be removed so the project's own applies"
+        );
+    }
+
+    #[test]
+    fn cache_sharing_is_explicit_and_never_overrides_a_managed_target() {
+        let dir = project_with_manifest(PLAIN);
+        let target = game_target_dir(&dir.path().join(".jackdaw"));
+        let cache = dir.path().join("workspace-build");
+        let spec = ShimSpec {
+            package_name: "game".into(),
+            crate_name: "game".into(),
+            project_root: dir.path().to_path_buf(),
+            extension_type: None,
+        };
+        for (native, share, managed, reported, expected) in [
+            (true, true, false, true, true),
+            (true, true, true, true, false),
+            (true, false, false, true, false),
+            (true, true, false, false, false),
+            (false, true, false, true, false),
+        ] {
+            let manifest = ProjectManifest {
+                native_pie: native,
+                share_cargo_cache: share,
+                ..Default::default()
+            };
+            let mut command =
+                game_build_command(&spec, &target, BuildLoad::Foreground, managed, &manifest);
+            configure_game_cache(
+                &mut command,
+                &manifest,
+                managed,
+                reported.then_some(cache.as_path()),
+                &mut |_| {},
+            );
+            let value = command
+                .get_envs()
+                .find(|(name, _)| *name == "CARGO_BUILD_BUILD_DIR")
+                .and_then(|(_, v)| v);
+            assert_eq!(value, expected.then_some(cache.as_os_str()));
+            assert_eq!(
+                command.get_args().any(|arg| arg == target.as_os_str()),
+                !managed
+            );
+        }
+    }
+
+    #[test]
+    fn play_reuses_a_cli_build_without_replacing_its_executable() {
+        let dir = project_with_manifest(PLAIN);
+        let root = dir.path();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(root.join("src/main.rs"), "fn main() {}").unwrap();
+        std::fs::create_dir(root.join(".cargo")).unwrap();
+        std::fs::write(
+            root.join(".cargo/config.toml"),
+            "[build]\ntarget-dir = 'cli output'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("jackdaw.toml"),
+            "native_pie = true\nshare_cargo_cache = true\n",
+        )
+        .unwrap();
+        // A real Cargo invocation checks the environment variable and the
+        // artifact location, neither of which an argument-only test covers.
+        let mut cli = user_toolchain_command("cargo");
+        detach_from_host_build(&mut cli);
+        let output = cli
+            .current_dir(root)
+            .args(["build", "--offline", "-j1"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let Some(cache) = crate::cargo_meta::CargoMeta::load_or_error(root)
+            .unwrap()
+            .into_build_directory()
+        else {
+            // Project toolchains without build-dir support use private outputs.
+            return;
+        };
+        let exe = format!("game{}", std::env::consts::EXE_SUFFIX);
+        let original = root.join("cli output/debug").join(&exe);
+        let original_time = std::fs::metadata(&original).unwrap().modified().unwrap();
+        let target = game_target_dir(&root.join(".jackdaw"));
+        let spec = ShimSpec {
+            package_name: "game".into(),
+            crate_name: "game".into(),
+            project_root: root.to_owned(),
+            extension_type: None,
+        };
+        let manifest = ProjectManifest::read_checked(root).unwrap();
+        let mut play = game_build_command(&spec, &target, BuildLoad::Foreground, false, &manifest);
+        configure_game_cache(&mut play, &manifest, false, Some(&cache), &mut |_| {});
+        let output = play.args(["--offline", "-j1"]).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let artifact = String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find(|record| {
+                record["reason"] == "compiler-artifact" && record["target"]["name"] == "game"
+            })
+            .expect("game compiler artifact");
+        assert_eq!(artifact["fresh"], true);
+        let private = target.join("debug").join(exe);
+        assert_eq!(
+            dunce::canonicalize(artifact["executable"].as_str().unwrap()).unwrap(),
+            dunce::canonicalize(private).unwrap()
+        );
+        assert_eq!(
+            std::fs::metadata(original).unwrap().modified().unwrap(),
+            original_time
         );
     }
 

@@ -17,13 +17,20 @@ Nothing compiles at play time once the project is built. The editor
 builds your game as an ordinary cargo binary when the project opens;
 Play launches that same executable and connects to it over IPC.
 
-That build goes to `.jackdaw/target/game` inside your project, never to
-the project's own `target/`. The editor builds the plain package, while
-the build you run from your terminal usually carries features of your
-own; keeping them apart means neither overwrites the other's binary, at
-the cost of compiling the dependencies once more. `.jackdaw/` is
-gitignored, so none of it is committed; a project that does not ignore it
-should.
+By default, Play keeps its executable and build cache in
+`.jackdaw/target/game`. Keep `.jackdaw/` out of version control.
+
+For projects already using Native PIE, add `share_cargo_cache = true`
+at the top level of `jackdaw.toml` to reuse your game's Cargo intermediates.
+The Play executable stays in `.jackdaw/target/game`. The editor uses the
+absolute build directory reported by the game's Cargo and falls back to
+its private cache when that field is unavailable. Remove the setting or
+set it to `false` to disable sharing.
+
+Matching toolchains, profiles and features give the most reuse. Concurrent
+builds may wait for Cargo's lock. A managed launch with
+`JACKDAW_GAME_USE_CARGO_TARGET_DIR=1` takes precedence and puts the
+executable in the launcher's existing absolute `CARGO_TARGET_DIR`.
 
 The editor compiles your dependencies optimized (`opt-level = 2`, line
 tables only) and your own crate as your profile says, because a game

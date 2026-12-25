@@ -66,6 +66,9 @@ pub struct ProjectManifest {
     /// Opt in to verified separate-process PIE with stable Bevy 0.20.0.
     #[serde(default)]
     pub native_pie: bool,
+    /// Reuse the game's Cargo intermediates while keeping Play executables private.
+    #[serde(default)]
+    pub share_cargo_cache: bool,
     /// Feature selection for the separate-process game, shared by admission and build.
     #[serde(default)]
     pub default_features: Option<bool>,
@@ -329,6 +332,15 @@ pub fn compare_project(root: &Path, manifest: &ProjectManifest) -> PinStatus {
 
 /// Check a Bevy 0.20 game built separately from the editor and its SDK.
 pub fn check_native_pie_admission(root: &Path, manifest: &ProjectManifest) -> Result<(), String> {
+    native_pie_build_directory(root, manifest).map(|_| ())
+}
+
+/// Reuse the metadata already needed for admission. Cargo resolves workspace
+/// roots, relative paths and project-specific build directory settings for us.
+pub(crate) fn native_pie_build_directory(
+    root: &Path,
+    manifest: &ProjectManifest,
+) -> Result<Option<PathBuf>, String> {
     if !manifest.native_pie
         || manifest.bsn_compatibility
         || ProjectManifest::uses_bsn_manifest(root)
@@ -490,6 +502,7 @@ mod tests {
         let manifest = ProjectManifest::read(Path::new("/definitely/not/here"));
         assert!(manifest.plugin.is_none());
         assert!(manifest.package.is_none());
+        assert!(!manifest.share_cargo_cache);
         assert_eq!(manifest.jackdaw, VersionPins::default());
     }
 
