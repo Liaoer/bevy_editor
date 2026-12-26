@@ -338,7 +338,9 @@ fn run_tool(cmd: &mut Command) -> Result<(), String> {
 /// lives. Uses the SDK's channel so it matches what the dylibs link.
 fn target_libdir(sdk: &SdkPaths) -> Option<PathBuf> {
     let mut cmd = sdk_toolchain_command("rustc");
-    if let Some(channel) = &sdk.toolchain {
+    if let Some(channel) = &sdk.toolchain
+        && jackdaw_env::sdk_toolchain_dir().is_none()
+    {
         cmd.arg(format!("+{channel}"));
     }
     let out = cmd.args(["--print", "target-libdir"]).output().ok()?;
@@ -358,7 +360,9 @@ fn target_libdir(sdk: &SdkPaths) -> Option<PathBuf> {
 /// dependency crate identifier, which is also the dylib's hashed basename.
 fn copy_rust_dependency_dylib(sdk: &SdkPaths, to: &Path, crate_name: &str) -> Result<(), String> {
     let mut cmd = sdk_toolchain_command("rustc");
-    if let Some(channel) = &sdk.toolchain {
+    if let Some(channel) = &sdk.toolchain
+        && jackdaw_env::sdk_toolchain_dir().is_none()
+    {
         cmd.arg(format!("+{channel}"));
     }
     // `-Zls` has no stable equivalent; see `jackdaw_project_build::linkage`.

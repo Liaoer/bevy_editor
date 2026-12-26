@@ -11,9 +11,12 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use include_dir::{Dir, include_dir};
+use jackdaw_project_build::bevy_source::PinError;
+use jackdaw_project_build::build_source::BuildSource;
 use jackdaw_project_build::modules::{GameDependencies, ModuleCatalog, ModuleSet};
 use jackdaw_project_build::runtime_wiring::{
-    PIE_FEATURE, RUNTIME_CRATE, RuntimeDependency, RuntimeWiring,
+    DEV_FEATURE, PIE_FEATURE, RUNTIME_CRATE, RuntimeDependency, RuntimeWiring, dev_feature_entries,
+    dev_links_bevy_dynamically,
 };
 use path_slash::PathExt as _;
 use toml_edit::DocumentMut;
@@ -209,7 +212,7 @@ pub fn run_new_cli(args: &[String]) -> ExitCode {
     let Some(raw_name) = first_positional(args, &["--path", "--modules"]) else {
         eprintln!(
             "jd new: usage: jd new <name> [--extension] [--path <dir>] [--no-git] \
-             [--modules <list> | --no-modules]"
+             [--modules <list> | --no-modules] [--no-prepared-build]"
         );
         return ExitCode::FAILURE;
     };
@@ -256,6 +259,9 @@ pub fn run_new_cli(args: &[String]) -> ExitCode {
             for a in &report.actions {
                 println!("  {a}");
             }
+            if kind == TemplateKind::Game && !args.iter().any(|a| a == "--no-prepared-build") {
+                fill_new_project(&dest);
+            }
             if !args.iter().any(|a| a == "--no-git") {
                 init_git_repository(&dest);
             }
@@ -263,18 +269,6 @@ pub fn run_new_cli(args: &[String]) -> ExitCode {
             // index, which is slow enough to look like a hang.
             println!("  checking dependencies resolve...");
             let warnings = check_new_project(&dest);
-            // The dev-checkout rewrite logs through `warn!`, which the
-            // CLI has no subscriber for, so without this the user ships
-            // a manifest full of absolute local paths and only finds
-            // out from a collaborator's failing build.
-            if let Some(checkout) = crate::dev_checkout::jackdaw_dev_checkout() {
-                println!(
-                    "\nnote: this jackdaw runs from the checkout at {}, so the new project \
-                     depends on its crates by path. That Cargo.toml is local to this machine; \
-                     switch those back to versions before sharing it.",
-                    checkout.display()
-                );
-            }
             for warning in &warnings {
                 eprintln!("\nwarning: {warning}");
             }
@@ -300,6 +294,76 @@ pub fn run_new_cli(args: &[String]) -> ExitCode {
     }
 }
 
+/// Fill a game just scaffolded at `dest` from the prepared Bevy build and
+/// seed its lockfile, printing progress while the copy runs, then the line
+/// saying what happened and a hint when making the build would help.
+#[expect(clippy::print_stdout, reason = "jd new reports the copy as it runs")]
+fn fill_new_project(dest: &Path) {
+    let mut ticker = FillTicker::default();
+    let report = jackdaw_project_build::warm::fill(
+        dest,
+        jackdaw_project_build::warm::LockfileSeeding::IfMissing,
+        &mut |progress| {
+            if let Some(line) = ticker.line(progress, std::time::Instant::now()) {
+                println!("  {line}");
+            }
+        },
+    );
+    println!("  {}", report.summary());
+    if let Some(hint) = report.hint() {
+        println!("  {hint}");
+    }
+}
+
+/// Decides which fill progress `jd new` prints: the start, then a line every
+/// ten percent or every five seconds, whichever comes first.
+#[derive(Default)]
+struct FillTicker {
+    last: Option<(u8, std::time::Instant)>,
+}
+
+impl FillTicker {
+    fn line(
+        &mut self,
+        progress: jackdaw_project_build::warm::FillProgress,
+        now: std::time::Instant,
+    ) -> Option<String> {
+        let percent = progress.percent();
+        let due = match self.last {
+            None => true,
+            Some((last_percent, at)) => {
+                percent >= last_percent.saturating_add(10)
+                    || now.duration_since(at) >= std::time::Duration::from_secs(5)
+            }
+        };
+        if !due || (percent == 100 && self.last.is_some_and(|(last, _)| last == 100)) {
+            return None;
+        }
+        self.last = Some((percent, now));
+        Some(format!(
+            "copying the prepared Bevy build: {percent}% of {}",
+            jackdaw_project_build::warm::human_bytes(progress.total_bytes)
+        ))
+    }
+}
+
+/// Make the project the prepared Bevy build compiles at `dir`: scaffold the
+/// game template there with the default modules when it has no manifest,
+/// as `jd new` does. The build holds its Bevy at this editor's commit.
+pub fn prepare_warm_project(dir: &Path) -> Result<(), String> {
+    if dir.join("Cargo.toml").is_file() {
+        return Ok(());
+    }
+    scaffold_new_project_with(
+        dir,
+        jackdaw_project_build::warm::WARM_PACKAGE,
+        TemplateKind::Game,
+        &ModuleCatalog::builtin().defaults(),
+    )
+    .map(drop)
+    .map_err(|error| error.to_string())
+}
+
 /// A problem with a freshly created project that its first build would
 /// otherwise be the first to report.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -322,9 +386,31 @@ pub enum NewProjectWarning {
         /// Cargo's first error line for the project.
         detail: String,
     },
+    /// The project's lockfile could not be held at the Bevy commit this
+    /// editor is built against.
+    BevyUnpinned {
+        /// The new project's directory.
+        project: PathBuf,
+        /// Why, with the commit.
+        error: PinError,
+    },
+    /// The project depends on the jackdaw crates of the checkout this editor
+    /// runs from, by a path local to this machine.
+    CheckoutPaths {
+        /// The new project's directory.
+        project: PathBuf,
+        /// The checkout the paths point into.
+        checkout: PathBuf,
+    },
 }
 
 impl NewProjectWarning {
+    /// True for a note the user does not have to act on before the project
+    /// opens.
+    pub fn is_note(&self) -> bool {
+        matches!(self, Self::CheckoutPaths { .. })
+    }
+
     /// One line naming the problem.
     pub fn summary(&self) -> String {
         match self {
@@ -335,6 +421,14 @@ impl NewProjectWarning {
             Self::DependenciesUnresolved { source, .. } => {
                 format!("The jackdaw crates could not be resolved from {source}")
             }
+            Self::BevyUnpinned { error, .. } => format!(
+                "Bevy could not be held at {}, the commit this editor is built against",
+                error.rev
+            ),
+            Self::CheckoutPaths { checkout, .. } => format!(
+                "The project depends on the jackdaw crates in the checkout at {} by path",
+                checkout.display()
+            ),
         }
     }
 
@@ -353,26 +447,87 @@ impl NewProjectWarning {
                 "Once that source is reachable, run jd doctor --project {} to check again",
                 project.display()
             ),
+            Self::BevyUnpinned { project, error } => {
+                format!("Run {} in {}", error.command(), project.display())
+            }
+            Self::CheckoutPaths { .. } => "Its Cargo.toml is local to this machine; switch \
+                                           those dependencies back to versions before sharing it"
+                .to_string(),
         }
     }
 
-    /// Cargo's own error line.
+    /// Cargo's own error line, empty when cargo reported nothing.
     pub fn cargo_error(&self) -> &str {
         match self {
             Self::EnclosingWorkspaceBroken { detail, .. }
             | Self::DependenciesUnresolved { detail, .. } => detail,
+            Self::BevyUnpinned { error, .. } => &error.detail,
+            Self::CheckoutPaths { .. } => "",
         }
     }
 }
 
-/// Where a project scaffolded by this editor fetches the jackdaw crates
-/// from: the checkout it runs from when the scaffold was rewritten to path
-/// dependencies on it, otherwise the source this build was made from.
-fn jackdaw_source_description() -> String {
-    match crate::dev_checkout::jackdaw_dev_checkout() {
-        Some(checkout) => format!("the checkout at {}", checkout.display()),
-        None => jackdaw_project_build::build_source::build_source().describe(),
+/// Where a project this editor scaffolds or imports fetches the jackdaw
+/// crates from: the checkout it runs from, otherwise the source this build
+/// was made from.
+pub(crate) fn project_jackdaw_source() -> BuildSource {
+    jackdaw_source_for(
+        crate::dev_checkout::jackdaw_dev_checkout(),
+        jackdaw_project_build::build_source::build_source(),
+    )
+}
+
+/// The checkout an editor runs from, when it runs from one, otherwise
+/// `built`, the source it was made from.
+fn jackdaw_source_for(checkout: Option<PathBuf>, built: BuildSource) -> BuildSource {
+    match checkout {
+        Some(checkout) => BuildSource::Path(checkout),
+        None => built,
     }
+}
+
+/// The note for a project that depends on the jackdaw crates of `checkout`
+/// by path.
+fn checkout_path_note(checkout: &Path) -> String {
+    format!(
+        "this jackdaw runs from the checkout at {}, so the project depends on its crates by \
+         path. That Cargo.toml is local to this machine; switch those back to versions before \
+         sharing it.",
+        checkout.display()
+    )
+}
+
+/// The `[dependencies]` of `manifest` that point into `checkout` by path.
+fn checkout_dependencies(manifest: &str, checkout: &Path) -> std::collections::BTreeSet<String> {
+    let Ok(doc) = manifest.parse::<DocumentMut>() else {
+        return std::collections::BTreeSet::new();
+    };
+    let Some(deps) = doc
+        .get("dependencies")
+        .and_then(toml_edit::Item::as_table_like)
+    else {
+        return std::collections::BTreeSet::new();
+    };
+    deps.iter()
+        .filter(|(_, entry)| {
+            entry
+                .get("path")
+                .and_then(toml_edit::Item::as_str)
+                .is_some_and(|path| Path::new(path).starts_with(checkout))
+        })
+        .map(|(name, _)| name.to_string())
+        .collect()
+}
+
+/// Whether a manifest going from `before` to `after` gains a dependency on
+/// `checkout` by path.
+fn adds_checkout_dependency(before: &str, after: &str, checkout: &Path) -> bool {
+    !checkout_dependencies(after, checkout).is_subset(&checkout_dependencies(before, checkout))
+}
+
+/// [`project_jackdaw_source`] as a phrase.
+fn jackdaw_source_description() -> String {
+    project_jackdaw_source().describe()
 }
 
 /// The project's path relative to the workspace root, as written in that
@@ -419,6 +574,15 @@ impl std::fmt::Display for NewProjectWarning {
                  `jd doctor --project {}` once that source is reachable.",
                 project.display()
             ),
+            Self::BevyUnpinned { project, error } => write!(
+                f,
+                "{} ({}); run `{}` in {}",
+                self.summary(),
+                error.detail,
+                error.command(),
+                project.display()
+            ),
+            Self::CheckoutPaths { checkout, .. } => f.write_str(&checkout_path_note(checkout)),
         }
     }
 }
@@ -430,13 +594,18 @@ pub fn check_new_project(dest: &Path) -> Vec<NewProjectWarning> {
     check_new_project_with(
         dest,
         jackdaw_project_build::cargo_meta::resolve_dependencies,
+        jackdaw_project_build::bevy_source::pin_project,
+        crate::dev_checkout::jackdaw_dev_checkout().as_deref(),
     )
 }
 
-/// [`check_new_project`] with the resolver supplied by the caller.
+/// [`check_new_project`] with the resolver, the Bevy pin and the checkout
+/// this editor runs from supplied by the caller.
 fn check_new_project_with(
     dest: &Path,
     resolves: impl Fn(&Path) -> Result<(), String>,
+    pins: impl Fn(&Path) -> Result<Option<String>, PinError>,
+    checkout: Option<&Path>,
 ) -> Vec<NewProjectWarning> {
     let mut warnings = Vec::new();
     // Creating a project inside an existing repo is normal, and a
@@ -452,6 +621,12 @@ fn check_new_project_with(
             detail,
         });
     }
+    if let Err(error) = pins(dest) {
+        warnings.push(NewProjectWarning::BevyUnpinned {
+            project: dest.to_path_buf(),
+            error,
+        });
+    }
     // A version that is not on the index yet would otherwise surface as
     // a baffling failure at the first build, with nothing connecting it
     // to the tool that wrote the file.
@@ -460,6 +635,15 @@ fn check_new_project_with(
             project: dest.to_path_buf(),
             source: jackdaw_source_description(),
             detail,
+        });
+    }
+    if let Some(checkout) = checkout
+        && let Ok(manifest) = std::fs::read_to_string(dest.join("Cargo.toml"))
+        && !checkout_dependencies(&manifest, checkout).is_empty()
+    {
+        warnings.push(NewProjectWarning::CheckoutPaths {
+            project: dest.to_path_buf(),
+            checkout: checkout.to_path_buf(),
         });
     }
     warnings
@@ -628,9 +812,34 @@ pub fn run_import_cli(args: &[String]) -> ExitCode {
                 );
                 return ExitCode::SUCCESS;
             }
+            let manifest = plan.package_dir.join("Cargo.toml");
+            let before = std::fs::read_to_string(&manifest).unwrap_or_default();
             match apply_import_plan(&plan) {
                 Ok(report) => {
                     println!("\nApplied {} change(s).", report.actions.len());
+                    let pinned = pin_imported_project(
+                        &plan,
+                        jackdaw_project_build::BEVY_REV,
+                        |rev| {
+                            println!(
+                                "  pinning bevy to {rev}, the commit this editor is built \
+                                 against..."
+                            );
+                        },
+                        jackdaw_project_build::bevy_source::pin_project,
+                    );
+                    match pinned {
+                        Some(Ok(pinned)) => println!("  {pinned}"),
+                        Some(Err(warning)) => eprintln!("warning: {warning}"),
+                        None => {}
+                    }
+                    if let Some(note) = import_path_note(
+                        &before,
+                        planned_write(&plan, &manifest),
+                        crate::dev_checkout::jackdaw_dev_checkout().as_deref(),
+                    ) {
+                        println!("\nnote: {note}");
+                    }
                     if report.created_lib_stub {
                         println!(
                             "\nYour project had no library target, so a `GamePlugin` stub was \
@@ -652,6 +861,57 @@ pub fn run_import_cli(args: &[String]) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Hold the lockfile of the project `plan` imported at `rev`, the Bevy
+/// commit this editor is built against, when the project takes Bevy from the
+/// main branch of Bevy's own repository. Calls `announce` before `pins`
+/// runs. Returns what was done, or the warning that names the command to
+/// run instead; `None` when there was nothing to do.
+fn pin_imported_project(
+    plan: &ImportPlan,
+    rev: Option<&str>,
+    announce: impl FnOnce(&str),
+    pins: impl Fn(&Path) -> Result<Option<String>, PinError>,
+) -> Option<Result<String, NewProjectWarning>> {
+    let rev = rev?;
+    let member = std::fs::read_to_string(plan.package_dir.join("Cargo.toml")).ok()?;
+    let workspace = if plan.package_dir == plan.root {
+        None
+    } else {
+        Some(std::fs::read_to_string(plan.root.join("Cargo.toml")).ok()?)
+    };
+    if !jackdaw_project_build::bevy_source::tracks_bevy_main(&member, workspace.as_deref()) {
+        return None;
+    }
+    announce(rev);
+    match pins(&plan.root) {
+        Ok(pinned) => pinned.map(Ok),
+        Err(error) => Some(Err(NewProjectWarning::BevyUnpinned {
+            project: plan.root.clone(),
+            error,
+        })),
+    }
+}
+
+/// The contents `plan` writes to `path`, if it writes it.
+fn planned_write<'a>(plan: &'a ImportPlan, path: &Path) -> Option<&'a str> {
+    plan.changes.iter().find_map(|change| match change {
+        ImportChange::WriteFile {
+            path: written,
+            contents,
+            ..
+        } if written == path => Some(contents.as_str()),
+        _ => None,
+    })
+}
+
+/// The note for an import that rewrites the package manifest from `before`
+/// to `after`, when that adds a dependency by path on `checkout`, the
+/// checkout this editor runs from.
+fn import_path_note(before: &str, after: Option<&str>, checkout: Option<&Path>) -> Option<String> {
+    let checkout = checkout?;
+    adds_checkout_dependency(before, after?, checkout).then(|| checkout_path_note(checkout))
 }
 
 /// Plan the edits that bring a project up to this jackdaw: refresh the
@@ -957,8 +1217,7 @@ fn bump_jackdaw_deps(deps: &mut dyn toml_edit::TableLike, requirement: &str) -> 
             // version requirement to bring forward. A git dependency on this
             // build's own repository moves to the revision it was built at.
             if table.get("git").is_some()
-                && let jackdaw_project_build::build_source::BuildSource::Git { repository, rev } =
-                    jackdaw_project_build::build_source::build_source()
+                && let BuildSource::Git { repository, rev } = project_jackdaw_source()
                 && table.get("git").and_then(|git| git.as_str()) == Some(repository.as_str())
                 && table
                     .get("rev")
@@ -1161,6 +1420,19 @@ pub fn scaffold_new_project_with(
     kind: TemplateKind,
     modules: &ModuleSet,
 ) -> Result<ScaffoldReport, ScaffoldError> {
+    scaffold_new_project_choosing(dest, project_name, kind, modules, None)
+}
+
+/// As [`scaffold_new_project_with`], with the game's Cargo.toml asking for
+/// `bevy_features` when given. Nothing is written when the choice cannot be
+/// applied.
+pub fn scaffold_new_project_choosing(
+    dest: &Path,
+    project_name: &str,
+    kind: TemplateKind,
+    modules: &ModuleSet,
+    bevy_features: Option<&jackdaw_project_build::bevy_features::BevyFeatures>,
+) -> Result<ScaffoldReport, ScaffoldError> {
     let modules = ModuleCatalog::builtin().complete(modules.clone());
     if dest.exists()
         && dest
@@ -1181,7 +1453,7 @@ pub fn scaffold_new_project_with(
     let mut files = Vec::new();
     collect_template_files(kind.dir(), &mut files);
 
-    let mut written = 0usize;
+    let mut rendered_files: Vec<(PathBuf, Vec<u8>)> = Vec::new();
     for file in files {
         let rel = file.path().to_slash_lossy().into_owned();
         let (dest_rel, contents): (PathBuf, Vec<u8>) = match rel.strip_suffix(".template") {
@@ -1204,23 +1476,28 @@ pub fn scaffold_new_project_with(
                 } else {
                     stripped
                 };
+                let rendered = match bevy_features {
+                    Some(features) if stripped == "Cargo.toml" => {
+                        jackdaw_project_build::bevy_features::set_in_text(&rendered, features)
+                            .map_err(|error| ScaffoldError::Io(error.to_string()))?
+                    }
+                    _ => rendered,
+                };
                 (PathBuf::from(stripped), rendered.into_bytes())
             }
             None => (PathBuf::from(&rel), file.contents().to_vec()),
         };
+        rendered_files.push((dest_rel, contents));
+    }
 
+    let written = rendered_files.len();
+    for (dest_rel, contents) in rendered_files {
         let out_path = dest.join(&dest_rel);
         if let Some(parent) = out_path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| ScaffoldError::Io(format!("{e}")))?;
         }
         std::fs::write(&out_path, contents).map_err(|e| ScaffoldError::Io(format!("{e}")))?;
-        written += 1;
     }
-
-    // In a jackdaw source checkout, repoint the new project's jackdaw
-    // deps at the local workspace so it builds against the code being
-    // worked on rather than the last release.
-    crate::dev_checkout::rewrite_jackdaw_dep_for_dev_checkout(dest);
 
     Ok(ScaffoldReport {
         actions: vec![format!("scaffolded {written} files")],
@@ -1376,7 +1653,8 @@ pub fn plan_import_with_modules(
             RuntimeDependency::Missing | RuntimeDependency::Plain
         );
     let plugin_ready = wire_runtime || declared_plain;
-    let pie_always = wiring.pie_feature || (wire_runtime && !wiring.pie_via_feature);
+    let pie_always =
+        wiring.pie_available() || (wire_runtime && wiring.pie_off_by_default.is_none());
     let windowless_ready = plugin_ready && pie_always;
     if let RuntimeDependency::Unsupported(form) = wiring.dependency {
         notes.push(format!(
@@ -1396,6 +1674,23 @@ pub fn plan_import_with_modules(
         });
         notes.extend(edit.notes);
     }
+    if wire_runtime {
+        let planned = changes.iter().find_map(|change| match change {
+            ImportChange::WriteFile { path, contents, .. } if *path == package_manifest => {
+                contents.parse::<DocumentMut>().ok()
+            }
+            _ => None,
+        });
+        let manifest = planned.as_ref().unwrap_or(&doc);
+        notes.extend(dev_feature_note(manifest, std::env::consts::OS));
+        if let Some(feature) = &wiring.pie_off_by_default {
+            notes.push(format!(
+                "only the feature `{feature}` turns on `pie`, and the editor builds the game \
+                 with its default features; add \"{feature}\" to `default` under [features] so \
+                 Play can reach the game"
+            ));
+        }
+    }
     let added_modules: Vec<String> = selected_modules
         .difference(&detected_modules)
         .cloned()
@@ -1412,6 +1707,8 @@ pub fn plan_import_with_modules(
             catalog.names(&added_modules)
         ));
     }
+
+    notes.extend(plan_dependency_profile(&mut changes, &package_dir));
 
     // Lib target: an explicit [lib] or the conventional src/lib.rs.
     let has_lib = doc.get("lib").is_some() || package_dir.join("src/lib.rs").is_file();
@@ -1540,13 +1837,17 @@ pub fn plan_import_with_modules(
     // A migration and the library stub wire the runtime themselves.
     if !migrated_bin_target {
         if bevy_mismatch && wiring.dependency == RuntimeDependency::Missing {
-            let mut features = module_runtime_features(&selected_modules);
-            features.push(PIE_FEATURE.to_string());
+            let features = module_runtime_features(&selected_modules);
+            let features = if features.is_empty() {
+                String::new()
+            } else {
+                format!(" --features {}", features.join(","))
+            };
             notes.push(format!(
-                "add the runtime once the project is on bevy {}: cargo add {} --features {}",
+                "add the runtime once the project is on bevy {}: cargo add {}{features}, {}",
                 jackdaw_project_build::BEVY_VERSION,
-                jackdaw_project_build::build_source::build_source().cargo_add("jackdaw_runtime"),
-                features.join(",")
+                project_jackdaw_source().cargo_add("jackdaw_runtime"),
+                dev_feature_instructions(std::env::consts::OS)
             ));
         }
         if !wiring.plugin && (has_lib || !plugin_ready) {
@@ -1637,6 +1938,93 @@ pub fn plan_import_with_modules(
         detected_modules,
         modules: selected_modules,
     })
+}
+
+/// Add the dependency profile settings a game build of `package_dir` would
+/// otherwise pass on cargo's command line to the manifest cargo reads
+/// profiles from, when `changes` already rewrites that manifest, so the
+/// editor's builds and the developer's share compiled dependencies. Returns
+/// the note to show, which names the settings to add by hand when the plan
+/// leaves that manifest alone.
+fn plan_dependency_profile(changes: &mut [ImportChange], package_dir: &Path) -> Option<String> {
+    let settings = jackdaw_project_build::missing_dependency_profile(package_dir);
+    if settings.is_empty() {
+        return None;
+    }
+    let manifest = jackdaw_project_build::profile_manifest(package_dir);
+    let added = planned_contents_mut(changes, &manifest).is_some_and(|contents| {
+        with_dependency_profile(contents, &settings)
+            .map(|updated| *contents = updated)
+            .is_some()
+    });
+    let lines: Vec<String> = settings
+        .iter()
+        .map(|setting| format!("{} = {}", setting.key(), setting.value().to_string().trim()))
+        .collect();
+    Some(if added {
+        format!(
+            "{} gets [profile.dev.package.\"*\"] {}, so the editor's builds and `cargo build` \
+             share compiled dependencies",
+            manifest.display(),
+            lines.join(", ")
+        )
+    } else {
+        format!(
+            "add {} under [profile.dev.package.\"*\"] in {} so the editor's builds and \
+             `cargo build` share compiled dependencies",
+            lines.join(" and "),
+            manifest.display()
+        )
+    })
+}
+
+/// The contents `changes` writes to `path`, if it writes it.
+fn planned_contents_mut<'a>(
+    changes: &'a mut [ImportChange],
+    path: &Path,
+) -> Option<&'a mut String> {
+    changes.iter_mut().find_map(|change| match change {
+        ImportChange::WriteFile {
+            path: written,
+            contents,
+            ..
+        } if written == path => Some(contents),
+        _ => None,
+    })
+}
+
+/// `manifest` with `settings` under `[profile.dev.package."*"]`, keeping any
+/// value already there. `None` when the manifest does not parse or holds
+/// the profile in a form that cannot take a table.
+fn with_dependency_profile(
+    manifest: &str,
+    settings: &[jackdaw_project_build::DependencyProfileSetting],
+) -> Option<String> {
+    let mut doc: DocumentMut = manifest.parse().ok()?;
+    let implicit = || {
+        let mut table = toml_edit::Table::new();
+        table.set_implicit(true);
+        toml_edit::Item::Table(table)
+    };
+    let dependencies = doc
+        .entry("profile")
+        .or_insert_with(implicit)
+        .as_table_mut()?
+        .entry("dev")
+        .or_insert_with(implicit)
+        .as_table_mut()?
+        .entry("package")
+        .or_insert_with(implicit)
+        .as_table_mut()?
+        .entry("*")
+        .or_insert_with(|| toml_edit::Item::Table(toml_edit::Table::new()))
+        .as_table_mut()?;
+    for setting in settings {
+        if !dependencies.contains_key(setting.key()) {
+            dependencies.insert(setting.key(), toml_edit::Item::Value(setting.value()));
+        }
+    }
+    Some(doc.to_string())
 }
 
 /// Apply a previously reviewed import plan.
@@ -1794,35 +2182,47 @@ fn runtime_dependency_edit(
     let mut doc: DocumentMut = manifest.parse().ok()?;
     let mut notes = Vec::new();
     let module_features = module_runtime_features(modules);
+    let os = std::env::consts::OS;
+    let dev_free = !names_dev_or_default_feature(&doc);
     match wiring.dependency {
         RuntimeDependency::Missing => {
             let mut features = module_features;
-            features.push(PIE_FEATURE.to_string());
+            if !dev_free {
+                features.push(PIE_FEATURE.to_string());
+            }
             let source = if wiring.workspace_declares {
                 "workspace = true".to_string()
             } else {
                 jackdaw_dep_requirement(RUNTIME_CRATE)
             };
-            let quoted = features
-                .iter()
-                .map(|feature| format!("\"{feature}\""))
-                .collect::<Vec<_>>()
-                .join(", ");
-            insert_dependency(
-                &mut doc,
-                RUNTIME_CRATE,
-                &format!("{{ {source}, features = [{quoted}] }}"),
-            )?;
-            notes.push(format!(
-                "Cargo.toml: adds jackdaw_runtime (features {}), which component discovery \
-                 and Play need",
-                features.join(", ")
-            ));
+            let entry = if features.is_empty() {
+                format!("{{ {source} }}")
+            } else {
+                format!("{{ {source}, features = [{}] }}", quoted_list(&features))
+            };
+            insert_dependency(&mut doc, RUNTIME_CRATE, &entry)?;
+            notes.push(if features.is_empty() {
+                "Cargo.toml: adds jackdaw_runtime, which component discovery and Play need"
+                    .to_string()
+            } else {
+                format!(
+                    "Cargo.toml: adds jackdaw_runtime (features {}), which component discovery \
+                     and Play need",
+                    features.join(", ")
+                )
+            });
+            if dev_free {
+                notes.push(add_dev_feature(&mut doc, os)?);
+            }
         }
         RuntimeDependency::Plain => {
             let mut wanted = Vec::new();
-            if !wiring.pie_available() {
-                wanted.push(PIE_FEATURE.to_string());
+            if !wiring.pie_available() && wiring.pie_off_by_default.is_none() {
+                if dev_free {
+                    notes.push(add_dev_feature(&mut doc, os)?);
+                } else {
+                    wanted.push(PIE_FEATURE.to_string());
+                }
             }
             wanted.extend(
                 module_features
@@ -1853,6 +2253,102 @@ fn runtime_dependency_edit(
         contents: doc.to_string(),
         notes,
     })
+}
+
+/// Whether `doc`'s own `[features]` table names a `default` or a `dev`
+/// feature.
+fn names_dev_or_default_feature(doc: &DocumentMut) -> bool {
+    doc.get("features")
+        .and_then(toml_edit::Item::as_table_like)
+        .is_some_and(|features| {
+            features.contains_key("default") || features.contains_key(DEV_FEATURE)
+        })
+}
+
+/// Whether `doc` depends on Bevy under the name `bevy`, not optionally.
+fn depends_on_bevy(doc: &DocumentMut) -> bool {
+    doc.get("dependencies")
+        .and_then(toml_edit::Item::as_table_like)
+        .and_then(|deps| deps.get("bevy"))
+        .is_some_and(|entry| {
+            !entry
+                .as_table_like()
+                .and_then(|table| table.get("optional"))
+                .and_then(toml_edit::Item::as_bool)
+                .unwrap_or(false)
+        })
+}
+
+/// The `dev` feature entries for a game with manifest `doc` on `os`. Bevy is
+/// linked as a shared library only where `os` allows and `doc` names `bevy`.
+fn dev_entries_for(doc: &DocumentMut, os: &str) -> Vec<String> {
+    dev_feature_entries(dev_links_bevy_dynamically(os) && depends_on_bevy(doc))
+}
+
+/// Add a `dev` feature, on by default, to `doc`'s `[features]`, returning the
+/// note that says so. The caller checks no `default` or `dev` exists.
+fn add_dev_feature(doc: &mut DocumentMut, os: &str) -> Option<String> {
+    let entries = dev_entries_for(doc, os);
+    let features = doc
+        .entry("features")
+        .or_insert_with(toml_edit::table)
+        .as_table_like_mut()?;
+    let mut default = toml_edit::Array::new();
+    default.push(DEV_FEATURE);
+    features.insert("default", toml_edit::value(default));
+    let mut dev = toml_edit::Array::new();
+    for entry in &entries {
+        dev.push(entry.as_str());
+    }
+    features.insert(DEV_FEATURE, toml_edit::value(dev));
+    Some(format!(
+        "Cargo.toml: adds a default `dev` feature ({}) for Play; ship with \
+         `cargo build --release --no-default-features`",
+        entries.join(", ")
+    ))
+}
+
+/// What to change by hand so a build to ship leaves `pie` out, for a game
+/// whose manifest `doc` lists `pie` on its own `jackdaw_runtime` entry.
+/// `None` when it does not.
+fn dev_feature_note(doc: &DocumentMut, os: &str) -> Option<String> {
+    let lists_pie = declared_dependencies(doc)
+        .runtime_features
+        .contains(PIE_FEATURE);
+    if !lists_pie {
+        return None;
+    }
+    let features = doc.get("features").and_then(toml_edit::Item::as_table_like);
+    let entries = |name: &str| -> Option<Vec<String>> {
+        let list = features?.get(name)?.as_array()?;
+        Some(
+            list.iter()
+                .filter_map(|value| value.as_str().map(str::to_string))
+                .collect(),
+        )
+    };
+    let default_line = match entries("default") {
+        None => format!("default = [\"{DEV_FEATURE}\"]"),
+        Some(list) if list.iter().any(|name| name == DEV_FEATURE) => String::new(),
+        Some(_) => format!("add \"{DEV_FEATURE}\" to `default`"),
+    };
+    let dev_line = match entries(DEV_FEATURE) {
+        None => format!(
+            "{DEV_FEATURE} = [{}]",
+            quoted_list(&dev_entries_for(doc, os))
+        ),
+        Some(_) => format!("add \"{RUNTIME_CRATE}/{PIE_FEATURE}\" to `{DEV_FEATURE}`"),
+    };
+    let lines: String = [default_line, dev_line]
+        .iter()
+        .filter(|line| !line.is_empty())
+        .map(|line| format!("\n    {line}"))
+        .collect();
+    Some(format!(
+        "Cargo.toml lists `pie` on jackdaw_runtime, so a build made with \
+         --no-default-features still compiles in Play's connection; to leave it out, remove \
+         \"pie\" from that list and under [features] write:{lines}"
+    ))
 }
 
 /// The runtime features and crate names `doc` declares itself, without
@@ -2449,6 +2945,11 @@ fn substitute_placeholders(
     let text = replace_line(text, "{{module_crates}}", &module_crate_lines(modules));
     let text = replace_line(&text, "{{bevy_pin_note}}", &bevy_pin_note());
     let text = replace_line(&text, "{{module_plugins}}", &module_plugin_lines(modules));
+    let text = replace_line(
+        &text,
+        "{{dev_feature}}",
+        &dev_feature_lines(std::env::consts::OS),
+    );
     text.replace("{{project-name | title_case}}", title)
         .replace(
             "{{jackdaw_modules}}",
@@ -2504,20 +3005,53 @@ fn replace_line(text: &str, placeholder: &str, lines: &str) -> String {
         .replace(&format!("{placeholder}\n"), lines)
 }
 
+/// The `default` and `dev` entries of a new game's `[features]` table, with
+/// their comment, for a game created on `os`.
+fn dev_feature_lines(os: &str) -> String {
+    let dynamic_linking = dev_links_bevy_dynamically(os);
+    let comment = if dynamic_linking {
+        "# `dev` links Bevy as a shared library for quick rebuilds and connects the\n\
+         # editor's Play button. Ship with `cargo build --release --no-default-features`.\n"
+    } else {
+        "# `dev` connects the editor's Play button. Ship with\n\
+         # `cargo build --release --no-default-features`. Bevy stays statically linked\n\
+         # on Windows, where its shared library needs extra linker settings.\n"
+    };
+    format!(
+        "{comment}default = [\"{DEV_FEATURE}\"]\n{DEV_FEATURE} = [{}]\n",
+        quoted_list(&dev_feature_entries(dynamic_linking))
+    )
+}
+
+/// How to write a new game's `dev` feature by hand on `os`, to follow a
+/// `cargo add` of the runtime.
+pub(crate) fn dev_feature_instructions(os: &str) -> String {
+    format!(
+        "then under [features] in Cargo.toml write:\n    default = [\"{DEV_FEATURE}\"]\n    \
+         {DEV_FEATURE} = [{}]",
+        quoted_list(&dev_feature_entries(dev_links_bevy_dynamically(os)))
+    )
+}
+
+/// `items` as the inside of a TOML array of strings.
+fn quoted_list(items: &[String]) -> String {
+    items
+        .iter()
+        .map(|item| format!("\"{item}\""))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// The runtime features a new game enables: its modules' features, then
-/// terrain and tilemap drawing and the editor link.
+/// terrain and tilemap drawing. The game's `dev` feature adds the editor link.
 fn template_runtime_features(modules: &ModuleSet) -> String {
     let mut features = module_runtime_features(modules);
-    for always in ["terrain", "tilemap", PIE_FEATURE] {
+    for always in ["terrain", "tilemap"] {
         if !features.iter().any(|feature| feature == always) {
             features.push(always.to_string());
         }
     }
-    features
-        .iter()
-        .map(|feature| format!("\"{feature}\""))
-        .collect::<Vec<_>>()
-        .join(", ")
+    quoted_list(&features)
 }
 
 /// The `jackdaw_runtime` features `modules` enable, in catalog order.
@@ -2568,12 +3102,11 @@ fn module_plugin_lines(modules: &ModuleSet) -> String {
         .collect()
 }
 
-/// How a scaffolded project asks for one of the public jackdaw crates: the
-/// registry line for a released editor, the exact revision for one built from
-/// git, the workspace crate for one built from a checkout. A version
-/// requirement alone would not resolve for a git-installed editor.
+/// How a scaffolded or imported project asks for one of the public jackdaw
+/// crates: the registry line for a released editor, the exact revision for
+/// one built from git, the checkout's crate for one running from a checkout.
 fn jackdaw_dep_requirement(crate_name: &str) -> String {
-    jackdaw_project_build::build_source::build_source().dep_requirement(crate_name)
+    project_jackdaw_source().dep_requirement(crate_name)
 }
 
 /// Title-case a kebab/snake name: `my-cool-game` becomes `My Cool Game`.
@@ -2676,6 +3209,35 @@ pub(crate) use jackdaw_project_build::detect::detect_plugin;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn jd_new_prints_fill_progress_in_steps() {
+        use jackdaw_project_build::warm::FillProgress;
+        let at = |copied_bytes| FillProgress {
+            files: 1,
+            copied_bytes,
+            total_bytes: 5_700_000_000,
+        };
+        let start = std::time::Instant::now();
+        let mut ticker = super::FillTicker::default();
+        assert_eq!(
+            ticker.line(at(1), start).as_deref(),
+            Some("copying the prepared Bevy build: 0% of 5.7 GB")
+        );
+        assert_eq!(ticker.line(at(285_000_000), start), None);
+        assert!(ticker.line(at(570_000_000), start).is_some());
+        assert_eq!(ticker.line(at(600_000_000), start), None);
+        let later = start + std::time::Duration::from_secs(6);
+        assert!(ticker.line(at(620_000_000), later).is_some());
+        assert!(ticker.line(at(5_700_000_000), later).is_some());
+        assert_eq!(
+            ticker.line(
+                at(5_700_000_000),
+                later + std::time::Duration::from_secs(10)
+            ),
+            None
+        );
+    }
+
     /// A fixture manifest on the Bevy this build supports: its `bevy = "0.20"`
     /// lines ask for whatever this build would scaffold.
     fn with_bevy(text: &str) -> String {
@@ -2725,13 +3287,18 @@ mod tests {
         let dest = outer.join("games").join("my-game");
         std::fs::create_dir_all(&dest).unwrap();
 
-        let warnings = check_new_project_with(&dest, |root| {
-            if root == outer {
-                Err("error: multiple workspace roots found".to_string())
-            } else {
-                Ok(())
-            }
-        });
+        let warnings = check_new_project_with(
+            &dest,
+            |root| {
+                if root == outer {
+                    Err("error: multiple workspace roots found".to_string())
+                } else {
+                    Ok(())
+                }
+            },
+            |_| Ok(None),
+            None,
+        );
 
         assert_eq!(
             warnings,
@@ -2754,8 +3321,321 @@ mod tests {
         std::fs::create_dir_all(&dest).unwrap();
 
         assert!(enclosing_workspace(&dest).is_none());
-        assert!(check_new_project_with(&dest, |_| Ok(())).is_empty());
+        assert!(check_new_project_with(&dest, |_| Ok(()), |_| Ok(None), None).is_empty());
         let _ = std::fs::remove_dir_all(&location);
+    }
+
+    #[test]
+    fn a_new_project_whose_bevy_could_not_be_pinned_names_the_command_to_run() {
+        let location = temp_dir("unpinned");
+        let dest = location.join("my-game");
+        std::fs::create_dir_all(&dest).unwrap();
+        let rev = "0123456789abcdef0123456789abcdef01234567";
+
+        let warnings = check_new_project_with(
+            &dest,
+            |_| Ok(()),
+            |_| {
+                Err(PinError {
+                    rev: rev.to_string(),
+                    detail: "error: failed to fetch".to_string(),
+                })
+            },
+            None,
+        );
+
+        assert!(
+            matches!(
+                warnings.as_slice(),
+                [NewProjectWarning::BevyUnpinned { project, .. }] if *project == dest
+            ),
+            "got: {warnings:?}"
+        );
+        let line = warnings[0].to_string();
+        assert!(!line.contains('\n'), "one line: {line}");
+        assert!(
+            line.contains(&format!("cargo update --package bevy --precise {rev}")),
+            "got: {line}"
+        );
+        assert!(line.contains(&dest.display().to_string()), "got: {line}");
+        assert!(
+            line.contains("error: failed to fetch"),
+            "the cause is named: {line}"
+        );
+        assert_eq!(warnings[0].cargo_error(), "error: failed to fetch");
+        let _ = std::fs::remove_dir_all(&location);
+    }
+
+    #[test]
+    fn a_new_project_is_pinned_before_its_dependencies_resolve() {
+        let location = temp_dir("pinned_first");
+        let dest = location.join("my-game");
+        std::fs::create_dir_all(&dest).unwrap();
+        let order = std::cell::RefCell::new(Vec::new());
+
+        let warnings = check_new_project_with(
+            &dest,
+            |_| {
+                order.borrow_mut().push("resolve");
+                Ok(())
+            },
+            |_| {
+                order.borrow_mut().push("pin");
+                Ok(Some("pinned bevy".to_string()))
+            },
+            None,
+        );
+
+        assert!(warnings.is_empty(), "got: {warnings:?}");
+        assert_eq!(order.into_inner(), ["pin", "resolve"]);
+        let _ = std::fs::remove_dir_all(&location);
+    }
+
+    #[test]
+    fn a_new_project_on_the_checkout_says_it_depends_on_it_by_path() {
+        let location = temp_dir("checkout_paths");
+        let dest = location.join("my-game");
+        std::fs::create_dir_all(&dest).unwrap();
+        let checkout = location.join("jackdaw");
+        std::fs::write(
+            dest.join("Cargo.toml"),
+            format!(
+                "[dependencies]\njackdaw_runtime = {{ path = '{}' }}\n",
+                checkout.join("crates/jackdaw_runtime").to_slash_lossy()
+            ),
+        )
+        .unwrap();
+
+        let warnings = check_new_project_with(&dest, |_| Ok(()), |_| Ok(None), Some(&checkout));
+        assert_eq!(
+            warnings,
+            vec![NewProjectWarning::CheckoutPaths {
+                project: dest.clone(),
+                checkout: checkout.clone(),
+            }]
+        );
+        assert!(
+            warnings[0]
+                .to_string()
+                .contains("depends on its crates by path")
+        );
+        assert!(warnings[0].cargo_error().is_empty());
+
+        let elsewhere = location.join("other-checkout");
+        assert!(
+            check_new_project_with(&dest, |_| Ok(()), |_| Ok(None), Some(&elsewhere)).is_empty()
+        );
+        let _ = std::fs::remove_dir_all(&location);
+    }
+
+    #[test]
+    fn scaffolding_from_a_checkout_depends_on_its_crates_by_path() {
+        let Some(checkout) = crate::dev_checkout::jackdaw_dev_checkout() else {
+            return;
+        };
+        let modules = ModuleCatalog::builtin().complete(
+            ["physics", "multiplayer"]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+        );
+        let game = temp_dir("checkout_game").join("my-game");
+        scaffold_new_project_with(&game, "my-game", TemplateKind::Game, &modules).unwrap();
+        let manifest = std::fs::read_to_string(game.join("Cargo.toml")).unwrap();
+        let paths = checkout_dependencies(&manifest, &checkout);
+        for krate in [
+            "jackdaw_runtime",
+            "jackdaw_avian_integration",
+            "jackdaw_multiplayer",
+        ] {
+            assert!(paths.contains(krate), "{krate} by path, got:\n{manifest}");
+        }
+        let extension = temp_dir("checkout_ext").join("my-ext");
+        scaffold_new_project(&extension, "my-ext", TemplateKind::Extension).unwrap();
+        let manifest = std::fs::read_to_string(extension.join("Cargo.toml")).unwrap();
+        assert!(
+            checkout_dependencies(&manifest, &checkout).contains("jackdaw_extension"),
+            "got:\n{manifest}"
+        );
+        let _ = std::fs::remove_dir_all(game.parent().unwrap_or(&game));
+        let _ = std::fs::remove_dir_all(extension.parent().unwrap_or(&extension));
+    }
+
+    #[test]
+    fn an_editor_running_from_a_checkout_takes_the_jackdaw_crates_from_it() {
+        let built = BuildSource::Git {
+            repository: "https://example.com/jackdaw".to_string(),
+            rev: "abc".to_string(),
+        };
+        let checkout = PathBuf::from("/work/jackdaw");
+        assert_eq!(
+            jackdaw_source_for(Some(checkout.clone()), built.clone()),
+            BuildSource::Path(checkout)
+        );
+        assert_eq!(jackdaw_source_for(None, built.clone()), built);
+    }
+
+    #[test]
+    fn import_and_new_ask_for_the_runtime_from_the_same_source() {
+        let requirement = jackdaw_dep_requirement("jackdaw_runtime");
+        if let Some(checkout) = crate::dev_checkout::jackdaw_dev_checkout() {
+            assert_eq!(
+                requirement,
+                format!(
+                    "path = '{}'",
+                    checkout
+                        .join("crates")
+                        .join("jackdaw_runtime")
+                        .to_slash_lossy()
+                )
+            );
+        }
+        let root = bevy_game("runtime-source", &with_bevy("bevy = \"0.20\"\n"));
+        let plan = plan_import_project(&root, None).unwrap();
+        let cargo = planned_contents(&plan, &root.join("Cargo.toml")).expect("Cargo.toml edit");
+        assert!(cargo.contains(&requirement), "got:\n{cargo}");
+        let template = jackdaw_dep_requirement("jackdaw_runtime");
+        let game = temp_dir("runtime-source-new").join("my-game");
+        scaffold_new_project(&game, "my-game", TemplateKind::Game).unwrap();
+        let manifest = std::fs::read_to_string(game.join("Cargo.toml")).unwrap();
+        assert!(manifest.contains(&template), "got:\n{manifest}");
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(game.parent().unwrap_or(&game));
+    }
+
+    fn imported(name: &str, bevy: &str) -> ImportPlan {
+        let root = temp_dir(name);
+        std::fs::write(
+            root.join("Cargo.toml"),
+            format!("[package]\nname = \"game\"\n\n[dependencies]\nbevy = {bevy}\n"),
+        )
+        .unwrap();
+        ImportPlan {
+            root: root.clone(),
+            package_dir: root,
+            package_name: "game".to_string(),
+            changes: Vec::new(),
+            notes: Vec::new(),
+            migrated_bin_target: false,
+            detected_modules: ModuleSet::new(),
+            modules: ModuleSet::new(),
+        }
+    }
+
+    const MAIN: &str = "{ git = \"https://github.com/bevyengine/bevy\", branch = \"main\" }";
+    const REV: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    #[test]
+    fn an_import_on_bevys_main_branch_is_pinned_after_saying_so() {
+        let plan = imported("import_pins", MAIN);
+        let announced = std::cell::Cell::new(false);
+        let pinned = pin_imported_project(
+            &plan,
+            Some(REV),
+            |rev| announced.set(rev == REV),
+            |root| {
+                assert_eq!(root, plan.root);
+                assert!(announced.get(), "announced before cargo runs");
+                Ok(Some(format!("pinned bevy to {REV}")))
+            },
+        );
+        assert_eq!(pinned, Some(Ok(format!("pinned bevy to {REV}"))));
+        let _ = std::fs::remove_dir_all(&plan.root);
+    }
+
+    #[test]
+    fn an_import_off_bevys_main_branch_is_left_alone() {
+        for (name, bevy) in [
+            (
+                "import_fork",
+                "{ git = \"https://github.com/someone/bevy\" }",
+            ),
+            (
+                "import_tag",
+                "{ git = \"https://github.com/bevyengine/bevy\", tag = \"v0.16.0\" }",
+            ),
+            ("import_release", "\"0.16\""),
+        ] {
+            let plan = imported(name, bevy);
+            let pinned = pin_imported_project(
+                &plan,
+                Some(REV),
+                |_| panic!("nothing to announce for {bevy}"),
+                |_| panic!("no pin for {bevy}"),
+            );
+            assert_eq!(pinned, None, "{bevy}");
+            let _ = std::fs::remove_dir_all(&plan.root);
+        }
+        let plan = imported("import_release_editor", MAIN);
+        assert_eq!(
+            pin_imported_project(&plan, None, |_| panic!("no pin"), |_| panic!("no pin")),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&plan.root);
+    }
+
+    #[test]
+    fn an_import_whose_pin_fails_names_the_command_and_the_cause() {
+        let plan = imported("import_pin_fails", MAIN);
+        let pinned = pin_imported_project(
+            &plan,
+            Some(REV),
+            |_| {},
+            |_| {
+                Err(PinError {
+                    rev: REV.to_string(),
+                    detail: "unable to update https://github.com/bevyengine/bevy".to_string(),
+                })
+            },
+        );
+        let Some(Err(warning)) = pinned else {
+            panic!("a warning, got {pinned:?}");
+        };
+        let line = warning.to_string();
+        assert!(!line.contains('\n'), "one line: {line}");
+        assert!(line.contains(&format!("cargo update --package bevy --precise {REV}")));
+        assert!(line.contains("unable to update"), "got: {line}");
+        assert!(
+            line.contains(&plan.root.display().to_string()),
+            "got: {line}"
+        );
+        let _ = std::fs::remove_dir_all(&plan.root);
+    }
+
+    #[test]
+    fn an_import_mentions_the_checkout_only_when_it_writes_a_path_to_it() {
+        let checkout = Path::new("/work/jackdaw");
+        let runtime = "jackdaw_runtime = { path = '/work/jackdaw/crates/jackdaw_runtime' }\n";
+        let added = format!("[dependencies]\nbevy = \"0.20\"\n{runtime}");
+        let note = import_path_note(
+            "[dependencies]\nbevy = \"0.20\"\n",
+            Some(&added),
+            Some(checkout),
+        );
+        assert!(note.is_some_and(|note| note.contains("/work/jackdaw")));
+
+        let before = format!("[dependencies]\n{runtime}");
+        let featured = "[dependencies]\njackdaw_runtime = { path = '/work/jackdaw/crates/jackdaw_runtime', \
+                        features = [\"pie\"] }\n";
+        assert_eq!(
+            import_path_note(&before, Some(featured), Some(checkout)),
+            None
+        );
+
+        let inherited =
+            "[dependencies]\njackdaw_runtime = { workspace = true, features = [\"pie\"] }\n";
+        assert_eq!(
+            import_path_note("[dependencies]\n", Some(inherited), Some(checkout)),
+            None
+        );
+        assert_eq!(
+            import_path_note("[dependencies]\n", Some(&added), None),
+            None
+        );
+        assert_eq!(
+            import_path_note("[dependencies]\n", None, Some(checkout)),
+            None
+        );
     }
 
     #[test]
@@ -2764,9 +3644,12 @@ mod tests {
         let dest = location.join("my-game");
         std::fs::create_dir_all(&dest).unwrap();
 
-        let warnings = check_new_project_with(&dest, |_| {
-            Err("error: failed to select a version for `jackdaw_runtime`".to_string())
-        });
+        let warnings = check_new_project_with(
+            &dest,
+            |_| Err("error: failed to select a version for `jackdaw_runtime`".to_string()),
+            |_| Ok(None),
+            None,
+        );
 
         assert!(
             matches!(
@@ -2819,7 +3702,33 @@ mod tests {
         let manifest = std::fs::read_to_string(dest.join("Cargo.toml")).unwrap();
         assert!(manifest.contains("name = \"my-game\""));
         assert!(!manifest.contains("crate-type"));
-        assert!(!manifest.contains("[features]"));
+        let doc: DocumentMut = manifest.parse().unwrap();
+        let dev_entries: Vec<&str> = doc["features"]["dev"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|entry| entry.as_str())
+            .collect();
+        assert_eq!(
+            dev_entries,
+            dev_feature_entries(dev_links_bevy_dynamically(std::env::consts::OS))
+        );
+        let default: Vec<&str> = doc["features"]["default"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|entry| entry.as_str())
+            .collect();
+        assert_eq!(default, ["dev"]);
+        let runtime_features = doc["dependencies"]["jackdaw_runtime"]["features"]
+            .as_array()
+            .unwrap();
+        assert!(
+            runtime_features
+                .iter()
+                .all(|feature| feature.as_str() != Some("pie")),
+            "pie comes from the dev feature, got:\n{manifest}"
+        );
         let lib = std::fs::read_to_string(dest.join("src/lib.rs")).unwrap();
         assert!(lib.contains("pub struct GamePlugin"));
         assert!(!lib.contains("{{"));
@@ -2828,6 +3737,27 @@ mod tests {
             main.contains("DefaultPlugins.set(jackdaw_runtime::image_plugin())"),
             "the game reads the project's 2D sampling: {main}"
         );
+    }
+
+    #[test]
+    fn a_new_games_dev_feature_links_bevy_dynamically_except_on_windows() {
+        for os in ["linux", "macos"] {
+            let lines = dev_feature_lines(os);
+            assert!(
+                lines.ends_with(
+                    "default = [\"dev\"]\ndev = [\"bevy/dynamic_linking\", \"jackdaw_runtime/pie\"]\n"
+                ),
+                "{os}: got:\n{lines}"
+            );
+            assert!(lines.contains("--no-default-features"), "{lines}");
+        }
+        let windows = dev_feature_lines("windows");
+        assert!(
+            windows.ends_with("default = [\"dev\"]\ndev = [\"jackdaw_runtime/pie\"]\n"),
+            "got:\n{windows}"
+        );
+        assert!(!windows.contains("bevy/dynamic_linking"), "{windows}");
+        assert!(windows.contains("statically linked"), "{windows}");
     }
 
     /// The templates state the whole jackdaw requirement rather than a
@@ -3256,7 +4186,11 @@ mod tests {
         let plan = plan_import_project(&root, None).unwrap();
         assert_eq!(plan.modules, modules(&["physics"]));
         let cargo = planned_contents(&plan, &root.join("Cargo.toml")).unwrap();
-        assert!(cargo.contains("features = [\"pie\"]"), "got:\n{cargo}");
+        assert!(!cargo.contains("\"physics\""), "got:\n{cargo}");
+        assert!(
+            cargo.contains("default = [\"dev\"]") && cargo.contains("\"jackdaw_runtime/pie\"]"),
+            "got:\n{cargo}"
+        );
     }
 
     /// Deferring a mismatch must not silence it. Recording this
@@ -3743,6 +4677,233 @@ mod tests {
     }
 
     #[test]
+    fn a_new_game_carries_the_dependency_profile_the_editor_builds_with() {
+        let game = temp_dir("profile_new").join("my-game");
+        scaffold_new_project(&game, "my-game", TemplateKind::Game).unwrap();
+        assert!(jackdaw_project_build::missing_dependency_profile(&game).is_empty());
+        let _ = std::fs::remove_dir_all(game.parent().unwrap_or(&game));
+    }
+
+    #[test]
+    fn an_import_adds_the_dependency_profile_the_editor_builds_with() {
+        let root = bevy_game("import-profile", &with_bevy("bevy = \"0.20\"\n"));
+        assert!(!jackdaw_project_build::missing_dependency_profile(&root).is_empty());
+
+        let plan = plan_import_project(&root, None).unwrap();
+        let cargo = planned_contents(&plan, &root.join("Cargo.toml")).expect("Cargo.toml edit");
+        assert!(
+            cargo.contains("[profile.dev.package.\"*\"]\nopt-level = 2\n"),
+            "got:\n{cargo}"
+        );
+        assert!(
+            cargo.contains("jackdaw_runtime"),
+            "the runtime edit is kept"
+        );
+        assert!(
+            plan.notes
+                .iter()
+                .any(|note| note.contains("share compiled dependencies")),
+            "{:?}",
+            plan.notes
+        );
+
+        apply_import_plan(&plan).unwrap();
+        assert!(jackdaw_project_build::missing_dependency_profile(&root).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_import_leaves_a_dependency_profile_the_project_chose() {
+        let root = bevy_game(
+            "import-own-profile",
+            &with_bevy("bevy = \"0.20\"\n\n[profile.dev]\nopt-level = 1\n"),
+        );
+        let plan = plan_import_project(&root, None).unwrap();
+        let cargo = planned_contents(&plan, &root.join("Cargo.toml")).expect("Cargo.toml edit");
+        assert!(!cargo.contains("profile.dev.package"), "got:\n{cargo}");
+        assert!(
+            !plan
+                .notes
+                .iter()
+                .any(|note| note.contains("share compiled dependencies"))
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_import_that_leaves_the_manifest_alone_names_the_profile_to_add() {
+        let root = bevy_game(
+            "profile-note",
+            &with_bevy("bevy = \"0.20\"\njackdaw_runtime = \"0.19\"\n"),
+        );
+        let cargo = std::fs::read_to_string(root.join("Cargo.toml")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            format!("{cargo}\n[features]\neditor = [\"jackdaw_runtime/pie\"]\n"),
+        )
+        .unwrap();
+        let plan = plan_import_project(&root, None).unwrap();
+        assert!(planned_contents(&plan, &root.join("Cargo.toml")).is_none());
+        assert!(
+            plan.notes
+                .iter()
+                .any(|note| note.starts_with("add opt-level = 2")),
+            "{:?}",
+            plan.notes
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_import_that_leaves_the_manifest_alone_says_how_to_add_a_dev_feature() {
+        let root = bevy_game(
+            "dev-note",
+            &with_bevy(
+                "bevy = \"0.20\"\njackdaw_runtime = { version = \"0.19\", features = [\"pie\"] }\n",
+            ),
+        );
+        let plan = plan_import_project(&root, None).unwrap();
+        assert!(planned_contents(&plan, &root.join("Cargo.toml")).is_none());
+        let expected = if cfg!(windows) {
+            "remove \"pie\" from that list and under [features] write:\n    \
+             default = [\"dev\"]\n    dev = [\"jackdaw_runtime/pie\"]"
+        } else {
+            "remove \"pie\" from that list and under [features] write:\n    \
+             default = [\"dev\"]\n    dev = [\"bevy/dynamic_linking\", \"jackdaw_runtime/pie\"]"
+        };
+        assert!(
+            plan.notes.iter().any(|note| note.contains(expected)),
+            "{:?}",
+            plan.notes
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_import_keeps_pie_on_the_dependency_when_the_game_has_a_default_feature() {
+        let root = bevy_game(
+            "dev-default",
+            &with_bevy("bevy = \"0.20\"\njackdaw_runtime = \"0.19\"\n"),
+        );
+        let cargo = std::fs::read_to_string(root.join("Cargo.toml")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            format!("{cargo}\n[features]\ndefault = []\n"),
+        )
+        .unwrap();
+        let plan = plan_import_project(&root, None).unwrap();
+        let cargo = planned_contents(&plan, &root.join("Cargo.toml")).expect("Cargo.toml edit");
+        assert!(
+            cargo.contains("jackdaw_runtime = { version = \"0.19\", features = [\"pie\"] }"),
+            "got:\n{cargo}"
+        );
+        assert!(!cargo.contains("dynamic_linking"), "got:\n{cargo}");
+        assert!(
+            plan.notes
+                .iter()
+                .any(|note| note.contains("lists `pie` on jackdaw_runtime")),
+            "{:?}",
+            plan.notes
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_game_whose_own_dev_feature_lacks_pie_is_told_to_add_it_there() {
+        let root = bevy_game(
+            "dev-without-pie",
+            &with_bevy(
+                "bevy = \"0.20\"\njackdaw_runtime = \"0.19\"\n\n\
+                 [features]\ndefault = [\"dev\"]\ndev = [\"bevy/file_watcher\"]\n",
+            ),
+        );
+        let plan = plan_import_project(&root, None).unwrap();
+        let cargo = planned_contents(&plan, &root.join("Cargo.toml")).expect("Cargo.toml edit");
+        assert!(
+            cargo.contains("jackdaw_runtime = { version = \"0.19\", features = [\"pie\"] }"),
+            "got:\n{cargo}"
+        );
+        let note = plan
+            .notes
+            .iter()
+            .find(|note| note.contains("lists `pie` on jackdaw_runtime"))
+            .expect("a note on moving pie");
+        assert!(
+            note.ends_with("write:\n    add \"jackdaw_runtime/pie\" to `dev`"),
+            "{note}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn importing_a_game_with_pie_in_its_dev_feature_again_still_wraps_default_plugins() {
+        let root = bevy_game(
+            "dev-again",
+            &with_bevy(
+                "bevy = \"0.20\"\njackdaw_runtime = \"0.19\"\n\n\
+                 [features]\ndefault = [\"dev\"]\ndev = [\"jackdaw_runtime/pie\"]\n",
+            ),
+        );
+        let plan = plan_import_project(&root, None).unwrap();
+        assert!(planned_contents(&plan, &root.join("Cargo.toml")).is_none());
+        let main = planned_contents(&plan, &root.join("src/main.rs")).expect("main.rs edit");
+        assert!(
+            main.contains("jackdaw_runtime::maybe_windowless("),
+            "got:\n{main}"
+        );
+        assert!(
+            !plan
+                .notes
+                .iter()
+                .any(|note| note.contains("lists `pie` on jackdaw_runtime")),
+            "{:?}",
+            plan.notes
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_dev_feature_links_bevy_dynamically_only_where_the_game_names_bevy_off_windows() {
+        let named: DocumentMut = "[dependencies]\nbevy = \"0.20\"\n".parse().unwrap();
+        let unnamed: DocumentMut =
+            "[dependencies]\nengine = { package = \"bevy\", version = \"0.20\" }\n"
+                .parse()
+                .unwrap();
+        let optional: DocumentMut =
+            "[dependencies]\nbevy = { version = \"0.20\", optional = true }\n"
+                .parse()
+                .unwrap();
+        assert_eq!(
+            dev_entries_for(&named, "linux"),
+            ["bevy/dynamic_linking", "jackdaw_runtime/pie"]
+        );
+        assert_eq!(dev_entries_for(&named, "windows"), ["jackdaw_runtime/pie"]);
+        assert_eq!(dev_entries_for(&unnamed, "linux"), ["jackdaw_runtime/pie"]);
+        assert_eq!(dev_entries_for(&optional, "macos"), ["jackdaw_runtime/pie"]);
+    }
+
+    #[test]
+    fn a_dependency_profile_is_added_beside_the_values_already_there() {
+        use jackdaw_project_build::DependencyProfileSetting::{LineTablesOnly, OptLevel};
+        let manifest = "[package]\nname = \"g\"\n\n[profile.dev.package.\"*\"]\ndebug = true\n";
+        let updated = with_dependency_profile(manifest, &[OptLevel, LineTablesOnly]).unwrap();
+        let doc: DocumentMut = updated.parse().unwrap();
+        let dependencies = &doc["profile"]["dev"]["package"]["*"];
+        assert_eq!(dependencies["opt-level"].as_integer(), Some(2));
+        assert_eq!(dependencies["debug"].as_bool(), Some(true));
+
+        let fresh = with_dependency_profile("[package]\nname = \"g\"\n", &[OptLevel]).unwrap();
+        assert!(
+            fresh.ends_with("[profile.dev.package.\"*\"]\nopt-level = 2\n"),
+            "got:\n{fresh}"
+        );
+        assert_eq!(
+            with_dependency_profile("profile = { dev = 1 }\n", &[OptLevel]),
+            None
+        );
+    }
+
+    #[test]
     fn import_wires_the_runtime_into_a_plain_bevy_game() {
         let root = bevy_game("wire-runtime", &with_bevy("bevy = \"0.20\"\n"));
 
@@ -3750,10 +4911,25 @@ mod tests {
         let cargo = planned_contents(&plan, &root.join("Cargo.toml")).expect("Cargo.toml edit");
         assert!(
             cargo.contains(&format!(
-                "jackdaw_runtime = {{ {}, features = [\"pie\"] }}",
+                "jackdaw_runtime = {{ {} }}",
                 jackdaw_dep_requirement("jackdaw_runtime")
             )),
             "got:\n{cargo}"
+        );
+        let dev = format!(
+            "[features]\ndefault = [\"dev\"]\ndev = [{}]\n",
+            quoted_list(&dev_feature_entries(dev_links_bevy_dynamically(
+                std::env::consts::OS
+            )))
+        );
+        assert!(cargo.contains(&dev), "got:\n{cargo}");
+        assert!(
+            !plan
+                .notes
+                .iter()
+                .any(|note| note.contains("lists `pie` on jackdaw_runtime")),
+            "{:?}",
+            plan.notes
         );
         let lib = planned_contents(&plan, &root.join("src/lib.rs")).expect("lib.rs edit");
         assert!(
@@ -3868,7 +5044,7 @@ mod tests {
         .unwrap();
         let cargo = std::fs::read_to_string(dest.join("Cargo.toml")).unwrap();
         assert!(
-            cargo.contains("features = [\"navmesh\", \"terrain\", \"tilemap\", \"pie\"] }"),
+            cargo.contains("features = [\"navmesh\", \"terrain\", \"tilemap\"] }"),
             "got:\n{cargo}"
         );
         assert!(!cargo.contains("avian3d"), "got:\n{cargo}");
@@ -3883,7 +5059,7 @@ mod tests {
             .unwrap();
         let cargo = std::fs::read_to_string(bare.join("Cargo.toml")).unwrap();
         assert!(
-            cargo.contains("features = [\"terrain\", \"tilemap\", \"pie\"] }"),
+            cargo.contains("features = [\"terrain\", \"tilemap\"] }"),
             "got:\n{cargo}"
         );
         assert!(!cargo.contains("avian3d"), "got:\n{cargo}");
@@ -3989,7 +5165,7 @@ mod tests {
         apply_import_plan(&plan).unwrap();
         let cargo = std::fs::read_to_string(&cargo_path).unwrap();
         assert!(
-            cargo.contains("features = [\"terrain\", \"tilemap\", \"pie\", \"navmesh\"]"),
+            cargo.contains("features = [\"terrain\", \"tilemap\", \"navmesh\"]"),
             "got:\n{cargo}"
         );
         assert!(cargo.contains("jackdaw_multiplayer = {"), "got:\n{cargo}");
@@ -4010,7 +5186,7 @@ mod tests {
         apply_import_plan(&plan).unwrap();
         let cargo = std::fs::read_to_string(&cargo_path).unwrap();
         assert!(
-            cargo.contains("features = [\"terrain\", \"tilemap\", \"pie\"]"),
+            cargo.contains("features = [\"terrain\", \"tilemap\"]"),
             "got:\n{cargo}"
         );
         assert!(cargo.contains("jackdaw_multiplayer = {"), "got:\n{cargo}");
@@ -4044,7 +5220,7 @@ mod tests {
     }
 
     #[test]
-    fn import_enables_pie_on_an_existing_runtime_dependency() {
+    fn import_gives_an_existing_runtime_dependency_pie_through_a_dev_feature() {
         let root = bevy_game(
             "add-pie",
             &with_bevy("bevy = \"0.20\"\njackdaw_runtime = \"0.19\"\n"),
@@ -4052,22 +5228,28 @@ mod tests {
         let plan = plan_import_project(&root, None).unwrap();
         let cargo = planned_contents(&plan, &root.join("Cargo.toml")).unwrap();
         assert!(
-            cargo.contains("jackdaw_runtime = { version = \"0.19\", features = [\"pie\"] }"),
+            cargo.contains("jackdaw_runtime = \"0.19\"\n"),
+            "got:\n{cargo}"
+        );
+        assert!(
+            cargo.contains("default = [\"dev\"]") && cargo.contains("\"jackdaw_runtime/pie\"]"),
             "got:\n{cargo}"
         );
 
         let root = bevy_game(
             "extend-features",
             &with_bevy(
-                "bevy = \"0.20\"\njackdaw_runtime = { version = \"0.19\", features = [\"navmesh\"] }\n",
+                "bevy = \"0.20\"\njackdaw_runtime = { version = \"0.19\", features = [\"navmesh\"] }\n\n\
+                 [features]\ndefault = [\"fast\"]\nfast = []\n",
             ),
         );
         let plan = plan_import_project(&root, None).unwrap();
         let cargo = planned_contents(&plan, &root.join("Cargo.toml")).unwrap();
         assert!(
             cargo.contains("features = [\"navmesh\", \"pie\"]"),
-            "got:\n{cargo}"
+            "a game with its own default features gets pie on the dependency, got:\n{cargo}"
         );
+        assert!(!cargo.contains("dynamic_linking"), "got:\n{cargo}");
     }
 
     #[test]
@@ -4091,7 +5273,8 @@ mod tests {
         let plan = plan_import_project(&root, None).unwrap();
         let cargo = planned_contents(&plan, &member.join("Cargo.toml")).unwrap();
         assert!(
-            cargo.contains("jackdaw_runtime = { workspace = true, features = [\"pie\"] }"),
+            cargo.contains("jackdaw_runtime = { workspace = true }")
+                && cargo.contains("\"jackdaw_runtime/pie\"]"),
             "got:\n{cargo}"
         );
         assert!(planned_contents(&plan, &root.join("Cargo.toml")).is_none());
@@ -4131,7 +5314,8 @@ mod tests {
         let root = bevy_game(
             "pie-comment",
             &with_bevy(
-                "bevy = \"0.20\"\njackdaw_runtime = \"0.19\" # scene loading\nrand = \"0.9\"\n",
+                "bevy = \"0.20\"\njackdaw_runtime = \"0.19\" # scene loading\nrand = \"0.9\"\n\n\
+                 [features]\ndefault = []\n",
             ),
         );
         let plan = plan_import_project(&root, None).unwrap();
@@ -4249,7 +5433,7 @@ mod tests {
         let plan = plan_import_project(&root, None).unwrap();
         let cargo = planned_contents(&plan, &member.join("Cargo.toml")).unwrap();
         assert!(
-            cargo.contains("jackdaw_runtime = { workspace = true, features = [\"pie\"] }"),
+            cargo.contains("jackdaw_runtime = { workspace = true }"),
             "got:\n{cargo}"
         );
     }
@@ -4302,5 +5486,180 @@ mod tests {
         assert!(root.join("jackdaw.toml").exists());
         assert!(root.join("src/lib.rs").exists());
         assert!(root.join(".jackdaw").is_dir());
+    }
+
+    #[test]
+    fn a_game_scaffolded_with_bevy_features_asks_for_them() {
+        use jackdaw_project_build::bevy_features::{BevyFeatures, read_manifest};
+        let dest = temp_dir("bevy_features_choice");
+        let wanted = BevyFeatures {
+            default_features: false,
+            features: ["3d".to_string(), "ui".to_string()].into(),
+        };
+        scaffold_new_project_choosing(
+            &dest,
+            "quiet-game",
+            TemplateKind::Game,
+            &ModuleCatalog::builtin().defaults(),
+            Some(&wanted),
+        )
+        .unwrap();
+        assert_eq!(read_manifest(&dest.join("Cargo.toml")).unwrap(), wanted);
+        let _ = std::fs::remove_dir_all(&dest);
+    }
+
+    /// The crates a game scaffolded with `modules` and `starter` depends on,
+    /// with the features it asks of each, its default features included, and
+    /// the Bevy features those default features turn on, each with its name.
+    fn scaffolded_requests(
+        modules: &ModuleSet,
+        starter: StarterScene,
+    ) -> (
+        Vec<jackdaw_project_build::bevy_features::DependencyRequest>,
+        std::collections::BTreeMap<String, String>,
+    ) {
+        let dest = temp_dir("bevy_snapshot");
+        let _ = std::fs::remove_dir_all(&dest);
+        scaffold_new_project_with(&dest, "snapshot-game", TemplateKind::Game, modules).unwrap();
+        write_starter_scene(&dest, starter).unwrap();
+        let manifest = std::fs::read_to_string(dest.join("Cargo.toml")).unwrap();
+        let _ = std::fs::remove_dir_all(&dest);
+        let doc = manifest.parse::<toml_edit::DocumentMut>().unwrap();
+        let strings = |item: Option<&toml_edit::Item>| -> Vec<String> {
+            item.and_then(toml_edit::Item::as_array)
+                .map(|list| {
+                    list.iter()
+                        .filter_map(|value| value.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        // Each dependency feature the default features turn on: the
+        // dependency, the feature, and the game's own feature that asks.
+        let mut enabled: Vec<[String; 3]> = Vec::new();
+        let mut pending = strings(doc.get("features").and_then(|table| table.get("default")));
+        while let Some(feature) = pending.pop() {
+            for entry in strings(doc.get("features").and_then(|table| table.get(&feature))) {
+                match entry.split_once('/') {
+                    Some((key, wanted)) => enabled.push([
+                        key.trim_end_matches('?').to_string(),
+                        wanted.to_string(),
+                        feature.clone(),
+                    ]),
+                    None => pending.push(entry),
+                }
+            }
+        }
+        let asked_of = |key: &str| -> Vec<(String, String)> {
+            enabled
+                .iter()
+                .filter(|[dependency, ..]| dependency == key)
+                .map(|[_, wanted, by]| (wanted.clone(), by.clone()))
+                .collect()
+        };
+        let project = asked_of("bevy").into_iter().collect();
+        let deps = doc["dependencies"].as_table_like().unwrap();
+        let requests = deps
+            .iter()
+            .filter(|(key, _)| *key != "bevy")
+            .map(|(key, item)| {
+                let table = item.as_table_like();
+                let get = |field: &str| table.and_then(|table| table.get(field));
+                let mut features: std::collections::BTreeSet<String> =
+                    strings(get("features")).into_iter().collect();
+                features.extend(asked_of(key).into_iter().map(|(wanted, _)| wanted));
+                jackdaw_project_build::bevy_features::DependencyRequest {
+                    name: get("package")
+                        .and_then(toml_edit::Item::as_str)
+                        .unwrap_or(key)
+                        .to_string(),
+                    features,
+                    default_features: get("default-features")
+                        .and_then(toml_edit::Item::as_bool)
+                        .unwrap_or(true),
+                }
+            })
+            .collect();
+        (requests, project)
+    }
+
+    /// The New Project page's picture of a new game's Bevy, checked against
+    /// the declarations of the crates a game scaffolded from each template
+    /// and with each module depends on, and against Bevy's feature tables.
+    #[test]
+    fn the_new_game_bevy_snapshot_matches_the_workspace() {
+        use jackdaw_project_build::bevy_features::BevyCatalog;
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let output = std::process::Command::new(
+            std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string()),
+        )
+        .current_dir(&workspace)
+        .args(["metadata", "--format-version", "1", "--locked"])
+        .output()
+        .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let json = String::from_utf8_lossy(&output.stdout);
+        let catalog = ModuleCatalog::builtin();
+        let defaults = catalog.defaults();
+
+        let mut cases: Vec<(ModuleSet, StarterScene)> = [
+            StarterScene::ThreeD,
+            StarterScene::TwoD,
+            StarterScene::Empty,
+        ]
+        .into_iter()
+        .map(|starter| (defaults.clone(), starter))
+        .collect();
+        for module in catalog.modules() {
+            if catalog.unavailable(&module.id).is_none() {
+                let mut modules = defaults.clone();
+                modules.insert(module.id.clone());
+                cases.push((catalog.complete(modules), StarterScene::ThreeD));
+            }
+        }
+        for (modules, starter) in cases {
+            let (requests, project) = scaffolded_requests(&modules, starter);
+            let snapshot = BevyCatalog::new_game(&modules);
+            assert_eq!(
+                snapshot.project_features(),
+                &project,
+                "the Bevy features a new game's own default features turn on differ from the snapshot"
+            );
+            let actual = BevyCatalog::for_dependencies(&json, &requests)
+                .unwrap()
+                .with_project_features(project);
+            assert_eq!(
+                snapshot.forced(),
+                actual.forced(),
+                "a new game with {modules:?} and {starter:?} turns on other Bevy features than the snapshot lists"
+            );
+            let (facade, internal) = snapshot.tables();
+            let (actual_facade, actual_internal) = actual.tables();
+            for (name, entries) in facade {
+                assert_eq!(
+                    Some(entries),
+                    actual_facade.get(name),
+                    "bevy's `{name}` differs from the snapshot"
+                );
+            }
+            for (name, entries) in internal {
+                assert_eq!(
+                    Some(entries),
+                    actual_internal.get(name),
+                    "bevy_internal's `{name}` differs from the snapshot"
+                );
+            }
+            for name in snapshot.names().chain(["default"]) {
+                assert_eq!(
+                    snapshot.includes(name),
+                    actual.includes(name),
+                    "what `{name}` turns on differs from the snapshot"
+                );
+            }
+        }
     }
 }

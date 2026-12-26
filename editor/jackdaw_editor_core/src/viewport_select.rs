@@ -73,8 +73,9 @@ pub(crate) fn add_to_extension(ctx: &mut ExtensionContext) {
 ///
 /// Escape is the universal back-out, so nearly everything on screen has a
 /// prior claim on it: a modal operator cancels, a dialog closes, an open
-/// menu or radial menu closes, a running gesture on the canvas or in a
-/// viewport is abandoned, and a keybind being recorded stops recording.
+/// menu or radial menu closes, a running gesture on the canvas, in a
+/// viewport or over the outliner's rows is abandoned, and a keybind being
+/// recorded stops recording.
 /// Only with none of those in flight, and something actually selected,
 /// does the press reach this far.
 ///
@@ -89,8 +90,7 @@ fn escape_is_free(
     sprite_gesture: Res<crate::sprite_gizmo::SpriteManipulation>,
     guide_gesture: Res<crate::ui_stage::GuideManipulation>,
     marquee: Res<crate::ui_stage::MarqueeSelect>,
-    box_select: Res<BoxSelectState>,
-    pan: Res<ViewportPan>,
+    (box_select, pan): (Res<BoxSelectState>, Res<ViewportPan>),
     menu_bar: Res<jackdaw_widgets::menu_bar::MenuBarState>,
     context_menu: Res<jackdaw_widgets::context_menu::ContextMenuState>,
     radial: Res<jackdaw_widgets::RadialMenuState>,
@@ -98,6 +98,7 @@ fn escape_is_free(
     add_entity_picker: Query<(), With<crate::add_entity_picker::AddEntityPicker>>,
     menu_popups: Query<&bevy::ui_widgets::MenuFocusState, With<bevy::ui_widgets::MenuPopup>>,
     (menu_took_escape, frame): (Res<MenuTookEscape>, Res<bevy::diagnostic::FrameCount>),
+    tree_drag: Query<(), With<jackdaw_feathers::tree_view::TreeDropPainted>>,
 ) -> bool {
     if selection.entities.is_empty() || guards.is_any_interaction_active() {
         return false;
@@ -114,6 +115,7 @@ fn escape_is_free(
         || marquee.corners().is_some()
         || box_select.active
         || pan.owns_press()
+        || !tree_drag.is_empty()
     {
         return false;
     }

@@ -26,6 +26,8 @@ pub const TEXT_SUCCESS: Color = Color::srgb(0.36, 0.72, 0.42);
 pub const TEXT_WARNING: Color = Color::srgb(0.92, 0.75, 0.28);
 /// Error text (e.g. a build that failed).
 pub const TEXT_ERROR: Color = Color::srgb(0.9, 0.32, 0.32);
+/// Accent yellow for a highlighted icon (#FFCA39).
+pub const ACCENT_YELLOW: Color = Color::srgb(1.0, 0.792, 0.224);
 
 // ---------------------------------------------------------------------------
 // Backgrounds (from Figma CSS, updated palette, slightly bluer tones)
@@ -79,25 +81,6 @@ pub const TAB_INACTIVE_TEXT: Color = Color::srgb(0.659, 0.659, 0.659);
 /// The base color (full alpha) for the drop overlay for draggable tabs
 pub const DROP_OVERLAY_BASE: Color = Color::srgb(0.126, 0.431, 0.784);
 
-// ---------------------------------------------------------------------------
-// Document tab strip (top-level header tabs; Figma spec)
-// ---------------------------------------------------------------------------
-
-/// Active document tab background (Figma #46474C)
-pub const DOC_TAB_ACTIVE_BG: Color = Color::srgb(0.275, 0.278, 0.298);
-/// Active document tab border (Figma rgba(255,255,255,0.05))
-pub const DOC_TAB_ACTIVE_BORDER: Color = Color::srgba(1.0, 1.0, 1.0, 0.05);
-/// Active document tab label color (Figma #DBDBDB)
-pub const DOC_TAB_ACTIVE_LABEL: Color = Color::srgb(0.859, 0.859, 0.859);
-/// Inactive document tab label color (Figma #838385)
-pub const DOC_TAB_INACTIVE_LABEL: Color = Color::srgb(0.514, 0.514, 0.522);
-/// Dirty-marker dot color inside an active tab (Figma #D9D9D9)
-pub const DOC_TAB_DIRTY_DOT: Color = Color::srgb(0.851, 0.851, 0.851);
-/// Scene tab accent stripe (Figma #206EC9)
-pub const DOC_TAB_SCENE_ACCENT: Color = Color::srgb(0.126, 0.431, 0.788);
-/// Tool tab accent stripe for things like Schedule Explorer (Figma #FFCA39)
-pub const DOC_TAB_TOOL_ACCENT: Color = Color::srgb(1.0, 0.792, 0.224);
-
 /// Background for Scene View dropdown + Play/Pause pills (Figma #36373B)
 pub const HEADER_CONTROL_BG: Color = Color::srgb(0.212, 0.216, 0.231);
 /// Border for Scene View dropdown + Play/Pause pills (Figma #414142)
@@ -106,6 +89,8 @@ pub const HEADER_CONTROL_BORDER: Color = Color::srgb(0.255, 0.255, 0.259);
 pub const HEADER_CONTROL_LABEL: Color = Color::srgb(0.855, 0.855, 0.855);
 /// Height shared by header pills: scene tabs, workspace dropdown, play/pause.
 pub const HEADER_CONTROL_HEIGHT: f32 = 24.0;
+/// Width of a vertical scrollbar that sits beside its container in a row.
+pub const SCROLLBAR_WIDTH: f32 = 6.0;
 
 // ---------------------------------------------------------------------------
 // Viewport-specific backgrounds
@@ -277,6 +262,8 @@ pub const TEXT_BODY_COLOR: Srgba = tailwind::ZINC_200;
 pub const TEXT_DISPLAY_COLOR: Srgba = tailwind::ZINC_50;
 /// Muted text color
 pub const TEXT_MUTED_COLOR: Srgba = tailwind::ZINC_400;
+/// Subtle text for hints and secondary captions (#838385)
+pub const TEXT_SUBTLE: Color = Color::srgb(0.514, 0.514, 0.522);
 
 // ---------------------------------------------------------------------------
 // Type-specific field label colors
@@ -375,9 +362,8 @@ pub const SPACING_LG: f32 = 12.0;
 pub const ROW_HEIGHT: f32 = 24.0;
 pub const HEADER_HEIGHT: f32 = 30.0;
 
-/// Label column of a label-left/control-right field row. One width for
-/// every such row in the editor, so labels line up down a panel and
-/// across panels.
+/// Label column of an inline field row, a checkbox with its label at the
+/// left. One width for every such row, so the boxes line up down a panel.
 pub const FIELD_LABEL_WIDTH: f32 = 96.0;
 /// How far the label column may give way in a panel too narrow for
 /// [`FIELD_LABEL_WIDTH`], before the control starts losing room instead.
@@ -392,12 +378,16 @@ pub const FIELD_ROW_HEIGHT: f32 = 24.0;
 /// draws its digits centred inside its own track, so a narrower track lets them
 /// overhang both ends. Wide enough for a signed four-figure value plus padding.
 pub const SLIDER_MIN_WIDTH: f32 = 76.0;
-/// Room a field row keeps clear at its right edge for the marks an editor hangs
-/// off a property, so a mark never lands on top of the control it describes.
+/// Room a field row keeps clear at the right of the line a mark sits on, for the
+/// marks an editor hangs off a property, so a mark never lands on the label or
+/// control it describes.
 pub const FIELD_DECORATION_GUTTER: f32 = 44.0;
+/// Room the name in an asset row keeps beside its buttons. Below this the
+/// buttons move to a line of their own under the name.
+pub const FIELD_NAME_MIN_WIDTH: f32 = 40.0;
 /// Horizontal inset per nesting level, for a sub-value shown under the
-/// feature it belongs to. The label column shrinks by the same amount, so
-/// the controls stay aligned.
+/// feature it belongs to. An inline row's label column shrinks by the same
+/// amount, so its control stays aligned.
 pub const FIELD_INDENT: f32 = 12.0;
 /// Edge of the square asset swatch leading a swatch row.
 pub const SWATCH_SIZE: f32 = 24.0;
@@ -408,8 +398,6 @@ pub const INPUT_HEIGHT: f32 = 28.0;
 
 /// Panel tab bar height (Figma: 30px)
 pub const PANEL_TAB_HEIGHT: f32 = 30.0;
-/// Gap between dock panes, and between the panes and the window edge.
-pub const PANEL_GAP: f32 = 6.0;
 /// Component card corner radius (Figma: 5px)
 pub const COMPONENT_CARD_RADIUS: f32 = 5.0;
 /// Breadcrumb bar height

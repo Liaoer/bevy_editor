@@ -72,6 +72,11 @@ pub use jackdaw_api_internal::{
 
 pub use jackdaw_api_internal::lifecycle::ExtensionKind;
 
+pub use jackdaw_panels::{
+    DockAreas, DockLayout, LayoutError, LayoutGroup, LayoutRepair, LayoutSplit, LayoutTab,
+    SavedDock, WorkspaceDescriptor,
+};
+
 pub use jackdaw_api_internal::{AppState, BackgroundTask, EditorEntity};
 
 /// The editor's selection. Read [`Selection`](selection::Selection) or query
@@ -224,7 +229,7 @@ pub mod ui {
 
     /// Build cards matching the editor's look, and standard field rows.
     pub use jackdaw_feathers::panel_card::{
-        InspectorCardEntities, InspectorCardOpts, InspectorCardRemoveButton, spawn_inspector_card,
+        InspectorCardEntities, InspectorCardOpts, InspectorCardRemoveItem, spawn_inspector_card,
         spawn_inspector_field_row,
     };
 
@@ -275,6 +280,7 @@ pub mod prelude {
         MenuEntryDescriptor, PanelContext, TopLevelMenu, WidgetDefinition,
         WidgetInstantiateContext, WidgetRegistry, WindowDescriptor, operator,
     };
+    pub use crate::{DockLayout, LayoutGroup, WorkspaceDescriptor};
 
     /// Helper [`SystemParam`](bevy::ecs::system::SystemParam) for
     /// operators that need to read or cancel the active modal.

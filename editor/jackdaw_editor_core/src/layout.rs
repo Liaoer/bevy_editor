@@ -1,14 +1,14 @@
 use bevy::app::PropagateOver;
 use bevy::feathers::controls::{ButtonVariant, FeathersToolButton};
 use bevy::feathers::theme::{InheritableThemeTextColor, ThemedText};
-use bevy::{prelude::*, ui_widgets::observe};
+use bevy::prelude::*;
 use jackdaw_api::prelude::*;
 use jackdaw_feathers::{
     button::{
         ButtonOperatorCall, ButtonProps, ButtonSize, ButtonVariant as EditorButtonVariant,
         IconButtonProps, button, icon_button,
     },
-    icons::{EditorFont, IconFont, icon_scene},
+    icons::{IconFont, icon_scene},
     menu_bar, status_bar,
     text_edit::{self, TextEditProps},
     tokens,
@@ -29,7 +29,7 @@ use crate::{
     gizmo_ops::GizmoSpaceToggleOp,
     gizmos::GizmoSpace,
     grid_ops::{GridDecreaseOp, GridIncreaseOp, GridToggleSnapOp},
-    hierarchy::{HierarchyPanel, HierarchyShowAllButton, HierarchyTreeContainer},
+    hierarchy::{HierarchyPanel, HierarchyTreeContainer, OutlinerHeader},
     inspector::Inspector,
     pie::{PiePauseOp, PiePlayOp, PieStepOp, PieStopOp, PlayPhase, PlayStatus},
     snapping::SnapSettings,
@@ -57,13 +57,6 @@ impl TabKind {
         }
     }
 
-    /// Colored accent stripe drawn at the left edge of the tab.
-    pub fn accent(self) -> Color {
-        match self {
-            TabKind::Scene => tokens::DOC_TAB_SCENE_ACCENT,
-        }
-    }
-
     /// Icon glyph rendered in the tab header.
     pub fn icon(self) -> Icon {
         match self {
@@ -84,16 +77,6 @@ pub enum SceneViewPreset {
 pub struct ActiveDocument {
     pub kind: TabKind,
 }
-
-/// Marker on the tab strip row container so the tab styling system can
-/// find its children.
-#[derive(Component)]
-pub struct DocumentTabStrip;
-
-/// Marker on an individual document tab button, tagged with the
-/// `TabKind` it activates when clicked.
-#[derive(Component)]
-pub struct DocumentTabButton(pub TabKind);
 
 /// Marker on a document content container. The per-frame
 /// `update_active_document_display` system toggles `Node::display` on
@@ -117,10 +100,10 @@ pub struct Toolbar;
 fn spawn_editor_main_area(parent: &mut ChildSpawnerCommands) {
     // Scene document (visible by default).
     //
-    // The dock tree is materialised by `jackdaw_panels`' reconciler
-    // under this single host. The default tree (left | (center over
-    // bottom) | right) is built in `init_layout` from registered
-    // windows; the user can drag panels anywhere within it.
+    // Bevy's dock shows the editor dock under this single host. The
+    // default layout (left | (center over bottom) | right) is built in
+    // `init_layout` from registered windows; the user can drag panels
+    // anywhere within it.
     parent.spawn((
         DocumentRoot(TabKind::Scene),
         EditorEntity,
@@ -133,7 +116,7 @@ fn spawn_editor_main_area(parent: &mut ChildSpawnerCommands) {
             ..Default::default()
         },
         children![(
-            jackdaw_panels::reconcile::DockTreeHost::default(),
+            jackdaw_panels::EditorDock,
             EditorEntity,
             Node {
                 width: percent(100),
@@ -153,28 +136,22 @@ pub fn spawn_editor(
     title_bar: Entity,
     body: Entity,
     icon_font: Handle<Font>,
-    editor_font: Handle<Font>,
     jackdaw_icon: Handle<Image>,
 ) {
     commands
         .entity(title_bar)
         .with_children(|title_bar_parent| {
-            title_bar_parent.spawn(window_title_bar_content(
-                icon_font.clone(),
-                editor_font.clone(),
-                jackdaw_icon,
-            ));
+            title_bar_parent.spawn(window_title_bar_content(icon_font.clone(), jackdaw_icon));
         });
     commands.entity(body).insert((
         EditorEntity,
+        bevy::ui_widgets::DragOverlayRoot,
         Node {
             width: percent(100),
             height: percent(100),
             flex_grow: 1.0,
             min_height: px(0.0),
             flex_direction: FlexDirection::Column,
-            padding: UiRect::horizontal(px(tokens::PANEL_GAP)),
-            row_gap: px(tokens::PANEL_GAP),
             overflow: Overflow::clip(),
             ..Default::default()
         },
@@ -187,7 +164,6 @@ pub fn spawn_editor_layout(
     mut commands: Commands,
     theme: Res<WindowChromeTheme>,
     icon_font: Res<IconFont>,
-    editor_font: Res<EditorFont>,
     jackdaw_icon: Res<JackdawIcon>,
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
     caption_font: Res<CaptionFont>,
@@ -204,14 +180,14 @@ pub fn spawn_editor_layout(
         slots.title_bar,
         slots.body,
         icon_font.0.clone(),
-        editor_font.0.clone(),
         jackdaw_icon.0.clone(),
     );
 }
 
-fn window_title_bar_content(
+/// The title bar row: the repository link, the menu bar, the scene tabs, the
+/// workspace menu and the Play controls.
+pub fn window_title_bar_content(
     icon_font: Handle<Font>,
-    editor_font: Handle<Font>,
     jackdaw_icon: Handle<Image>,
 ) -> impl Bundle {
     (
@@ -229,24 +205,8 @@ fn window_title_bar_content(
         children![
             title_bar_repo_link(jackdaw_icon),
             menu_bar::menu_bar_shell(),
-            (
-                crate::scenes::ui::SceneTabStrip,
-                EditorEntity,
-                Pickable::IGNORE,
-                Node {
-                    flex_direction: FlexDirection::Row,
-                    align_items: AlignItems::Center,
-                    height: percent(100),
-                    column_gap: px(4.0),
-                    flex_shrink: 1.0,
-                    flex_grow: 1.0,
-                    min_width: px(0.0),
-                    overflow: Overflow::scroll_x(),
-                    ..Default::default()
-                },
-                ScrollPosition::default(),
-            ),
-            crate::workspace_dropdown::workspace_dropdown_trigger(editor_font, icon_font.clone()),
+            crate::scenes::ui::scene_tab_strip(),
+            crate::workspace_dropdown::workspace_dropdown_trigger(),
             play_pause_controls(icon_font),
         ],
     )
@@ -722,8 +682,9 @@ pub fn toolbar_op_button(op_id: &'static str, icon: Icon) -> impl Scene {
     }
 }
 
-pub fn hierarchy_content(icon_font: Handle<Font>) -> impl Bundle {
-    let add_entity_icon_font = icon_font.clone();
+/// The outliner: a header the filter, the filter menu and the Add Entity
+/// button are put in, the tree, the runtime group and the scene counts.
+pub fn hierarchy_content() -> impl Bundle {
     (
         HierarchyPanel,
         Node {
@@ -735,75 +696,15 @@ pub fn hierarchy_content(icon_font: Handle<Font>) -> impl Bundle {
         },
         children![
             (
+                OutlinerHeader,
                 Node {
                     flex_direction: FlexDirection::Row,
                     align_items: AlignItems::Center,
                     column_gap: px(tokens::SPACING_XS),
                     width: percent(100),
                     padding: UiRect::vertical(px(tokens::SPACING_XS)),
-                    border_radius: BorderRadius::all(px(tokens::BORDER_RADIUS_SM)),
                     ..Default::default()
                 },
-                children![
-                    (
-                        Node {
-                            flex_grow: 1.0,
-                            ..Default::default()
-                        },
-                        children![(
-                            HierarchyFilter,
-                            text_edit::text_edit(
-                                TextEditProps::default()
-                                    .with_placeholder("Filter...")
-                                    .allow_empty()
-                            ),
-                        )],
-                    ),
-                    (
-                        HierarchyShowAllButton,
-                        jackdaw_feathers::tooltip::Tooltip::title("Show All Entities")
-                            .with_description(
-                                "Toggle visibility of editor-internal entities and \
-                                 hidden objects in the hierarchy.",
-                            ),
-                        icon_button(
-                            IconButtonProps::new(Icon::Eye)
-                                .variant(EditorButtonVariant::Ghost)
-                                .color(tokens::TEXT_SECONDARY),
-                            &icon_font,
-                        ),
-                    ),
-                ],
-            ),
-            (
-                crate::add_entity_picker::AddEntityButton,
-                button(ButtonProps::new("").align_left()),
-                observe(|mut click: On<PointerClick>, mut commands: Commands| {
-                    click.propagate(false);
-                    commands.queue(|world: &mut World| {
-                        world.run_system_cached(crate::add_entity_picker::open_add_entity_picker)
-                    });
-                },),
-                children![
-                    (
-                        Text::new(String::from(Icon::PackagePlus.unicode())),
-                        TextFont {
-                            font: add_entity_icon_font.into(),
-                            font_size: tokens::ICON_SM,
-                            ..Default::default()
-                        },
-                        TextColor(tokens::TEXT_PRIMARY),
-                    ),
-                    (
-                        LocalizedText::new("add-entity"),
-                        TextFont {
-                            font_size: tokens::TEXT_SIZE,
-                            weight: FontWeight::MEDIUM,
-                            ..Default::default()
-                        },
-                        TextColor(tokens::TEXT_PRIMARY),
-                    ),
-                ],
             ),
             (
                 HierarchyTreeContainer,
@@ -983,52 +884,6 @@ pub fn update_active_document_display(
     }
 }
 
-/// Refresh tab-strip styling. Active tab gets its bg + border; inactive
-/// tabs go transparent.
-pub fn update_tab_strip_highlights(
-    active: Res<ActiveDocument>,
-    mut tabs: Query<(
-        &DocumentTabButton,
-        &mut BackgroundColor,
-        &mut BorderColor,
-        &Children,
-    )>,
-    mut texts: Query<&mut TextColor>,
-) {
-    if !active.is_changed() {
-        return;
-    }
-    for (tab, mut tab_bg, mut tab_border, children) in &mut tabs {
-        let is_active = tab.0 == active.kind;
-
-        tab_bg.0 = if is_active {
-            tokens::DOC_TAB_ACTIVE_BG
-        } else {
-            Color::NONE
-        };
-        *tab_border = BorderColor::all(if is_active {
-            tokens::DOC_TAB_ACTIVE_BORDER
-        } else {
-            Color::NONE
-        });
-
-        let label_color = if is_active {
-            tokens::DOC_TAB_ACTIVE_LABEL
-        } else {
-            tokens::DOC_TAB_INACTIVE_LABEL
-        };
-
-        // First child is the accent strip; skip it (its color is
-        // type-fixed). Second and third children are the icon and
-        // label text; refresh their colors.
-        for child in children.iter().skip(1) {
-            if let Ok(mut tc) = texts.get_mut(child) {
-                tc.0 = label_color;
-            }
-        }
-    }
-}
-
 /// Custom status bar that wraps the feathers status bar sections and adds
 /// a connection indicator on the far right.
 pub fn editor_status_bar() -> impl Bundle {
@@ -1040,7 +895,7 @@ pub fn editor_status_bar() -> impl Bundle {
             justify_content: JustifyContent::SpaceBetween,
             width: Val::Percent(100.0),
             height: Val::Px(tokens::STATUS_BAR_HEIGHT),
-            padding: UiRect::horizontal(Val::Px(tokens::SPACING_MD)),
+            padding: UiRect::horizontal(Val::Px(jackdaw_panels::PANE_GAP + tokens::SPACING_MD)),
             flex_shrink: 0.0,
             ..Default::default()
         },
@@ -1148,7 +1003,7 @@ pub fn inspector_components_content() -> impl Bundle {
             // Strip mount: the category tab rail is spawned here by the
             // On<Add<InspectorCategoryStripMount>> observer in InspectorPlugin.
             (crate::inspector::category_strip::InspectorCategoryStripMount,),
-            // Content column: add-header + search header + scrollable card list.
+            // Content column: filter, add-header and tags, then the scrollable card list.
             (
                 Node {
                     flex_direction: FlexDirection::Column,
@@ -1162,15 +1017,12 @@ pub fn inspector_components_content() -> impl Bundle {
                     ..Default::default()
                 },
                 children![
-                    // Add-header mount: per-category add UI populated by
-                    // `rebuild_add_header` whenever `ActiveInspectorCategory` changes.
-                    (crate::inspector::add_header::InspectorAddHeaderMount,),
                     (
                         Node {
                             flex_direction: FlexDirection::Column,
                             width: percent(100),
                             padding: UiRect::all(px(tokens::SPACING_SM)),
-                            row_gap: px(tokens::SPACING_XS),
+                            row_gap: px(tokens::SPACING_SM),
                             flex_shrink: 0.0,
                             border_radius: BorderRadius::all(px(tokens::BORDER_RADIUS_SM)),
                             ..Default::default()
@@ -1192,13 +1044,13 @@ pub fn inspector_components_content() -> impl Bundle {
                                     children![(
                                         crate::inspector::InspectorSearch,
                                         text_edit::text_edit(
-                                            TextEditProps::default()
-                                                .with_placeholder("Filter...")
-                                                .allow_empty()
+                                            TextEditProps::default().with_placeholder("Filter...")
                                         ),
                                     )],
                                 ),],
                             ),
+                            // Per-category add UI populated by `rebuild_add_header`.
+                            (crate::inspector::add_header::InspectorAddHeaderMount,),
                             (crate::tags::InspectorTagsMount,),
                             crate::inspector::unavailable::unavailable_notice(),
                         ],

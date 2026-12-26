@@ -174,7 +174,10 @@ fn spawn_input_row(
     let row = spawn_field_row(
         commands,
         body,
-        FieldRowProps::new(super::sentence(&spec.name)),
+        FieldRowProps {
+            inline: spec.kind == InputKind::Bool,
+            ..FieldRowProps::new(super::sentence(&spec.name))
+        },
     );
     let field = |component| RecipeInputField {
         root,
@@ -205,11 +208,7 @@ fn spawn_input_row(
         InputKind::Text => {
             let text = jackdaw_recipe::value_text(value);
             commands.spawn((
-                text_edit(
-                    TextEditProps::default()
-                        .with_default_value(text)
-                        .allow_empty(),
-                ),
+                text_edit(TextEditProps::default().with_default_value(text)),
                 field(None),
                 ChildOf(row.control),
             ));
@@ -358,11 +357,7 @@ fn spawn_promote_form(
             },
         );
         commands.spawn((
-            text_edit(
-                TextEditProps::default()
-                    .with_default_value(value.to_string())
-                    .allow_empty(),
-            ),
+            text_edit(TextEditProps::default().with_default_value(value.to_string())),
             RecipePromoteField { form, text: which },
             ChildOf(row.control),
         ));

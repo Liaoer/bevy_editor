@@ -17,8 +17,10 @@ Nothing compiles at play time once the project is built. The editor
 builds your game as an ordinary cargo binary when the project opens;
 Play launches that same executable and connects to it over IPC.
 
-By default, Play keeps its executable and build cache in
-`.jackdaw/target/game`. Keep `.jackdaw/` out of version control.
+Play normally keeps its executable in `.jackdaw/target/game`. Keep
+`.jackdaw/` out of version control. Standard projects share intermediate
+artifacts with the game's own builds when Cargo supports it. Native PIE
+projects use a private cache by default.
 
 For projects already using Native PIE, add `share_cargo_cache = true`
 at the top level of `jackdaw.toml` to reuse your game's Cargo intermediates.
@@ -48,6 +50,19 @@ into a dependency in a debugger is limited: the code is optimized and carries
 line tables only, so it has no local variables to show. Setting `debug = true`
 under `[profile.dev.package."*"]` keeps full debug info, on code still
 optimized.
+
+The editor builds the game with its default features, as `cargo run` does. A
+new project's default `dev` feature turns on the runtime's `pie` feature, which
+Play needs, and links Bevy as a shared library so a rebuild after an edit is
+quick. A project created on Windows leaves the shared library out, since it
+does not link there without extra settings. A project created elsewhere has it
+on; to build it on Windows, remove `"bevy/dynamic_linking"` from `dev` in
+`Cargo.toml`, as `jd doctor` points out. To build the game to ship, leave the
+feature out:
+
+```bash
+cargo build --release --no-default-features
+```
 
 The Play menu lists the **run configurations** in your
 project's `jackdaw.toml` (`[[run]]` entries carrying a name, environment

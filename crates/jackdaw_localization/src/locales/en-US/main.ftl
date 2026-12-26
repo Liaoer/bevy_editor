@@ -1,11 +1,11 @@
 cancel = Cancel
 submit = Submit
 add-node = Add Node
-add-entity = Add Entity
 add-component = Add Component
 ready = Ready
 no-animation-clip-on-selection = No animation clip on selection. Pick a named entity and create one.
 new-workspace = New Workspace
+rename-workspace = Rename Workspace
 preparing-build = Preparing build...
 read-only = (read-only)
 material-not-loaded = (material not loaded)

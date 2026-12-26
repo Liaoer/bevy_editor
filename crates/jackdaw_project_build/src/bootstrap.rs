@@ -303,14 +303,20 @@ pub fn check_prerequisites() -> Vec<Prereq> {
         },
     });
 
-    out.push(match &rustup {
-        Some(version) => Prereq {
+    out.push(match (&rustup, jackdaw_env::sdk_toolchain_dir()) {
+        (_, Some(dir)) => Prereq {
+            name: "rustup",
+            status: CheckStatus::Ok,
+            detail: format!("not needed; using the toolchain at {}", dir.display()),
+            fix: None,
+        },
+        (Some(version), None) => Prereq {
             name: "rustup",
             status: CheckStatus::Ok,
             detail: version.clone(),
             fix: None,
         },
-        None => Prereq {
+        (None, None) => Prereq {
             name: "rustup",
             status: CheckStatus::Fail,
             detail: "not found on PATH".to_string(),
@@ -640,7 +646,7 @@ fn run_cargo(
 /// The part of a failed build's stderr worth showing in a message: from the
 /// first error on, so warnings rendered before it do not push it out of view,
 /// and bounded. The whole of it goes to the setup log.
-fn error_summary(stderr: &str) -> String {
+pub(crate) fn error_summary(stderr: &str) -> String {
     const MAX_LINES: usize = 40;
     let lines: Vec<&str> = stderr.lines().collect();
     let first_error = lines
@@ -661,7 +667,11 @@ fn error_summary(stderr: &str) -> String {
 /// Turn one line of `cargo --message-format=json-render-diagnostics` into
 /// setup events: a finished compile unit bumps `done`; a rendered
 /// diagnostic becomes log lines. Non-JSON or other records are ignored.
-fn report_cargo_line(line: &str, done: &mut u32, report: &mut impl FnMut(SetupProgress)) {
+pub(crate) fn report_cargo_line(
+    line: &str,
+    done: &mut u32,
+    report: &mut impl FnMut(SetupProgress),
+) {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
         return;
     };

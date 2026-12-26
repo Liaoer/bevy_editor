@@ -612,59 +612,55 @@ pub fn disable_extension(world: &mut World, id: &str) -> bool {
 /// The dock layout before an extension is reloaded, so the reload can put
 /// back the tabs its unload closed.
 pub struct DockLayoutSnapshot {
-    live: Option<jackdaw_panels::tree::DockTree>,
-    workspaces: Vec<(String, jackdaw_panels::tree::DockTree)>,
+    live: Option<jackdaw_panels::DockSnapshot>,
+    workspaces: Vec<(String, jackdaw_panels::SavedDock)>,
 }
 
 impl DockLayoutSnapshot {
-    /// Record the live dock tree and every workspace's tree.
+    /// Record the dock and every workspace's dock.
     pub fn capture(world: &World) -> Self {
         Self {
-            live: world
-                .get_resource::<jackdaw_panels::tree::DockTree>()
-                .cloned(),
+            live: jackdaw_panels::dock::snapshot(world),
             workspaces: world
                 .get_resource::<jackdaw_panels::WorkspaceRegistry>()
                 .map(|registry| {
-                    registry
-                        .workspaces
-                        .iter()
-                        .map(|workspace| (workspace.id.clone(), workspace.tree.clone()))
+                    (registry.workspaces.iter())
+                        .filter_map(|workspace| {
+                            Some((workspace.id.clone(), workspace.dock.clone()?))
+                        })
                         .collect()
                 })
                 .unwrap_or_default(),
         }
     }
 
-    /// Put back each recorded tree that has lost tabs since the capture,
-    /// leaving out the tabs of windows that are no longer registered.
+    /// Put back the dock and each recorded workspace dock that has lost tabs
+    /// since the capture, leaving out the tabs of windows that are no longer
+    /// registered.
     pub fn restore(self, world: &mut World) {
+        if let Some(snapshot) = self.live {
+            jackdaw_panels::dock::restore_lost_tabs(world, snapshot);
+        }
         let Some(registry) = world.get_resource::<jackdaw_panels::WindowRegistry>() else {
             return;
         };
-        let live = self.live.and_then(|snapshot| {
-            let current = world.get_resource::<jackdaw_panels::tree::DockTree>()?;
-            restored_tree(snapshot, current, registry)
-        });
-        let workspaces: Vec<(String, jackdaw_panels::tree::DockTree)> = world
+        let workspaces: Vec<(String, jackdaw_panels::SavedDock)> = world
             .get_resource::<jackdaw_panels::WorkspaceRegistry>()
             .map(|workspaces| {
                 self.workspaces
                     .into_iter()
                     .filter_map(|(id, snapshot)| {
-                        let current = &workspaces.workspaces.iter().find(|w| w.id == id)?.tree;
-                        Some((id, restored_tree(snapshot, current, registry)?))
+                        let workspace = workspaces.workspaces.iter().find(|w| w.id == id)?;
+                        let current = workspace.dock.as_ref()?;
+                        Some((id, restored_dock(snapshot, current, registry)?))
                     })
                     .collect()
             })
             .unwrap_or_default();
-        if let Some(tree) = live {
-            *world.resource_mut::<jackdaw_panels::tree::DockTree>() = tree;
-        }
         if let Some(mut registry) = world.get_resource_mut::<jackdaw_panels::WorkspaceRegistry>() {
-            for (id, tree) in workspaces {
+            for (id, dock) in workspaces {
                 if let Some(workspace) = registry.workspaces.iter_mut().find(|w| w.id == id) {
-                    workspace.tree = tree;
+                    workspace.dock = Some(dock);
                 }
             }
         }
@@ -673,24 +669,29 @@ impl DockLayoutSnapshot {
 
 /// `snapshot` without the tabs of unregistered windows, when `current` has
 /// lost a tab `snapshot` holds. `None` when nothing was lost.
-fn restored_tree(
-    mut snapshot: jackdaw_panels::tree::DockTree,
-    current: &jackdaw_panels::tree::DockTree,
+fn restored_dock(
+    mut snapshot: jackdaw_panels::SavedDock,
+    current: &jackdaw_panels::SavedDock,
     registry: &jackdaw_panels::WindowRegistry,
-) -> Option<jackdaw_panels::tree::DockTree> {
-    let lost = snapshot
-        .tabs()
-        .any(|(_, tab)| !current.has_window_kind(&tab.window_id));
-    if !lost {
+) -> Option<jackdaw_panels::SavedDock> {
+    let windows: Vec<String> = (snapshot.tree().tabs())
+        .map(|(_, tab)| {
+            jackdaw_panels::parse_panel_key(tab.panel.as_str())
+                .0
+                .to_string()
+        })
+        .collect();
+    if windows.iter().all(|window| current.names_window(window)) {
         return None;
     }
-    let unregistered: Vec<String> = snapshot
-        .tabs()
-        .filter(|(_, tab)| registry.get(&tab.window_id).is_none())
-        .map(|(_, tab)| tab.window_id.clone())
-        .collect();
-    for window in unregistered {
-        snapshot.remove_window_kind(&window);
+    for window in windows
+        .iter()
+        .filter(|window| registry.get(window).is_none())
+    {
+        if let Err(error) = snapshot.close_window(window) {
+            warn!("the layout of a workspace before the reload cannot be put back: {error}");
+            return None;
+        }
     }
     Some(snapshot)
 }
@@ -757,24 +758,34 @@ pub(crate) fn deindex_and_cleanup_operator_on_remove(
 }
 
 /// Unregister a dock window from [`jackdaw_panels::WindowRegistry`] and
-/// purge it from the live dock tree and every stored workspace tree when
-/// its marker entity despawns, so disabling an extension visibly removes
-/// its windows.
+/// close its tabs in the dock and every stored workspace tree when its
+/// marker entity despawns, so disabling an extension visibly removes its
+/// windows.
 pub(crate) fn cleanup_window_on_remove(
     trigger: On<Remove<RegisteredWindow>>,
     windows: Query<&RegisteredWindow>,
     mut registry: ResMut<jackdaw_panels::WindowRegistry>,
-    mut dock_tree: ResMut<jackdaw_panels::tree::DockTree>,
     mut workspaces: ResMut<jackdaw_panels::WorkspaceRegistry>,
+    mut commands: Commands,
 ) {
     let Ok(w) = windows.get(trigger.event_target()) else {
         return;
     };
     info!("Unregistering window: {}", w.id);
     registry.unregister(&w.id);
-    dock_tree.remove_window_kind(&w.id);
+    let window_id = w.id.clone();
+    commands.queue(move |world: &mut World| {
+        jackdaw_panels::dock::close_window(world, &window_id);
+    });
     for workspace in workspaces.workspaces.iter_mut() {
-        workspace.tree.remove_window_kind(&w.id);
+        if let Some(dock) = &mut workspace.dock
+            && let Err(error) = dock.close_window(&w.id)
+        {
+            warn!(
+                "the {} tabs of workspace {} cannot be closed: {error}",
+                w.id, workspace.id
+            );
+        }
     }
 }
 

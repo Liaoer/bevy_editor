@@ -11,6 +11,7 @@ pub mod jd;
 pub mod model;
 mod ops;
 mod pages;
+pub mod prepared_build;
 mod project_actions;
 pub mod ui;
 
@@ -21,6 +22,7 @@ use bevy::prelude::*;
 use bevy::ui_widgets::ValueChange;
 use jackdaw_api::prelude::*;
 use jackdaw_feathers::text_edit::TextEditValue;
+use jackdaw_project_build::bevy_features::BevyFeatures;
 use jackdaw_project_build::modules::{ModuleCatalog, ModuleSet};
 use jackdaw_releases::Channel;
 
@@ -49,6 +51,8 @@ impl Plugin for LauncherPlugin {
             .init_resource::<IndexStatus>()
             .init_resource::<EditorHandoff>()
             .init_resource::<LauncherNotice>()
+            .init_resource::<prepared_build::PreparedBuild>()
+            .init_resource::<prepared_build::PreparedBuildTools>()
             .insert_resource(Launcher(LauncherData::read()))
             .add_observer(dispatch_toggle_operator)
             .add_systems(
@@ -56,7 +60,20 @@ impl Plugin for LauncherPlugin {
                 (
                     refresh_launcher_data,
                     start_index_refresh.run_if(move || windowed),
+                    prepared_build::look_at_prepared_build.run_if(move || windowed),
                 ),
+            )
+            .add_systems(
+                OnExit(AppState::ProjectSelect),
+                prepared_build::hold_prepared_build,
+            )
+            .add_systems(
+                Update,
+                (
+                    prepared_build::poll_prepared_build,
+                    prepared_build::drive_prepared_build.run_if(in_state(AppState::ProjectSelect)),
+                )
+                    .chain(),
             )
             .add_systems(
                 Update,
@@ -81,6 +98,8 @@ impl Plugin for LauncherPlugin {
                     pages::rebuild_editor_list,
                     pages::rebuild_new_project,
                     pages::rebuild_extensions,
+                    pages::rebuild_prepared_build,
+                    pages::fill_prepared_bar_slots,
                     pages::fill_text_slots,
                 )
                     .chain()
@@ -266,6 +285,11 @@ impl Template {
         }
     }
 
+    /// The Bevy features the template's game asks for.
+    pub fn bevy_features(self) -> BevyFeatures {
+        BevyFeatures::default()
+    }
+
     pub fn starter(self) -> jackdaw_editor_core::scaffold::StarterScene {
         match self {
             Self::TwoD => jackdaw_editor_core::scaffold::StarterScene::TwoD,
@@ -282,6 +306,9 @@ pub struct NewProjectForm {
     pub editor: Option<String>,
     pub template: Template,
     pub modules: ModuleSet,
+    pub bevy_features: BevyFeatures,
+    /// Whether the Bevy features list is shown.
+    pub bevy_features_open: bool,
     pub name: String,
     pub location: PathBuf,
     pub git: bool,
@@ -296,6 +323,8 @@ impl Default for NewProjectForm {
             editor: None,
             template: Template::default(),
             modules: ModuleCatalog::builtin().defaults(),
+            bevy_features: Template::default().bevy_features(),
+            bevy_features_open: false,
             name: "my_game".into(),
             location: jackdaw_editor_core::project::read_last_new_project_location()
                 .unwrap_or_else(default_projects_dir),

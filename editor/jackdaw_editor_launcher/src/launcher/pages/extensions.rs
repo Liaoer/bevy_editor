@@ -595,7 +595,7 @@ fn entry_row(entry: &Entry, selected: bool) -> impl Scene {
             format!("pending - turns {}", if entry.on { "on" } else { "off" }),
             tokens::CHIP_CAUTION_TEXT,
         ),
-        (None, false) => (entry.detail.clone(), tokens::DOC_TAB_INACTIVE_LABEL),
+        (None, false) => (entry.detail.clone(), tokens::TEXT_SUBTLE),
     };
     let name = entry.name.clone();
     let on = entry.on;
@@ -832,6 +832,7 @@ pub fn apply(world: &mut World, restart: bool) {
         world.resource_mut::<Launcher>().0 = data;
     }
     if restart && view.project.is_none() && jackdaw_editor_core::restart::can_restart().is_some() {
+        super::super::prepared_build::stop_for_handoff(world);
         jackdaw_editor_core::restart::restart_jackdaw();
     }
 }

@@ -20,8 +20,7 @@ use jackdaw_feathers::tokens;
 
 use crate::util::OperatorResultExt as _;
 
-/// A viewport panel on a fresh editor app, built the way the dock reconciler
-/// builds one.
+/// A viewport panel on a fresh editor app, built the way the dock builds one.
 fn panel(app: &mut App) -> Entity {
     let parent = app
         .world_mut()
@@ -499,6 +498,13 @@ fn saved_layout(windows: &[&str], fronted: &str) -> jackdaw_panels::DockLayout {
         .into()
 }
 
+/// The saved record of [`saved_layout`].
+fn saved_dock(windows: &[&str], fronted: &str) -> serde_json::Value {
+    let dock = jackdaw_panels::SavedDock::from_layout(&saved_layout(windows, fronted))
+        .expect("a valid layout");
+    serde_json::to_value(&dock).expect("the dock serializes")
+}
+
 /// Load `layout` the way opening a project does.
 fn load_layout(app: &mut App, layout: serde_json::Value) {
     app.world_mut()
@@ -540,17 +546,16 @@ fn a_saved_layout_holding_both_viewports_loads_as_one_tab() {
             name: "Authoring".to_string(),
             icon: None,
             accent_color: [0.0, 0.0, 0.0, 1.0],
-            tree: saved_layout(
+            dock: Some(saved_dock(
                 &["jackdaw.viewport", "jackdaw.viewport_2d"],
                 "jackdaw.viewport_2d",
-            )
-            .build()
-            .expect("a valid layout"),
+            )),
+            tree: None,
         }],
     };
     load_layout(
         &mut app,
-        serde_json::to_value(&persist).expect("the persist serialises"),
+        serde_json::to_value(&persist).expect("the persist serializes"),
     );
 
     let (windows, active) = loaded_leaf(&app);
@@ -566,17 +571,60 @@ fn a_saved_layout_holding_both_viewports_loads_as_one_tab() {
 #[test]
 fn a_saved_layout_holding_only_the_canvas_loads_the_viewport() {
     let mut app = util::editor_test_app();
-    let tree = saved_layout(&["jackdaw.viewport_2d"], "jackdaw.viewport_2d")
-        .build()
-        .expect("a valid layout");
+    let persist = jackdaw_panels::WorkspacesPersist {
+        active: Some("authoring".to_string()),
+        workspaces: vec![jackdaw_panels::WorkspacePersist {
+            id: "authoring".to_string(),
+            name: "Authoring".to_string(),
+            icon: None,
+            accent_color: [0.0, 0.0, 0.0, 1.0],
+            dock: Some(saved_dock(&["jackdaw.viewport_2d"], "jackdaw.viewport_2d")),
+            tree: None,
+        }],
+    };
     load_layout(
         &mut app,
-        serde_json::to_value(&tree).expect("the tree serialises"),
+        serde_json::to_value(&persist).expect("the persist serializes"),
     );
 
     let (windows, active) = loaded_leaf(&app);
     assert_eq!(windows, vec!["jackdaw.viewport".to_string()]);
     assert_eq!(active.as_deref(), Some("jackdaw.viewport"));
+}
+
+/// A layout saved as one bare dock tree, with no workspace list and no
+/// version, opens in the active workspace.
+#[test]
+fn a_saved_bare_tree_loads_in_the_active_workspace() {
+    let mut app = util::editor_test_app();
+    let tree = serde_json::json!({
+        "nodes": {
+            "0": {
+                "Leaf": {
+                    "area_id": "center",
+                    "style": "TabBar",
+                    "windows": [{ "window_id": "jackdaw.viewport_2d", "id": 1 }],
+                    "active": 1,
+                    "persistent": true
+                }
+            }
+        },
+        "root": 0,
+        "next_id": 1,
+        "next_tab_id": 1
+    });
+    load_layout(&mut app, tree);
+
+    let (windows, active) = loaded_leaf(&app);
+    assert_eq!(windows, vec!["jackdaw.viewport".to_string()]);
+    assert_eq!(active.as_deref(), Some("jackdaw.viewport"));
+    let registry = app.world().resource::<jackdaw_panels::WorkspaceRegistry>();
+    let active = registry.active_workspace().expect("an active workspace");
+    let dock = active
+        .dock
+        .as_ref()
+        .expect("the active workspace keeps the dock");
+    assert!(dock.names_window("jackdaw.viewport"));
 }
 
 /// Routing a UI scene into the first panel regardless would leave the user
@@ -720,9 +768,9 @@ fn a_3d_capture_accepts_a_pixel_region_and_refuses_a_world_one() {
     }
 }
 
-/// The dock reconciler rebuilds a leaf whenever its tabs change, it is split,
-/// or the workspace switches, so a panel that always started in the 3D world
-/// would drop a screen's canvas on any of them.
+/// The dock builds a panel again when its tab is opened or the workspace
+/// switches, so a panel that always started in the 3D world would drop a
+/// screen's canvas on any of them.
 #[test]
 fn a_panel_built_while_the_canvas_is_showing_opens_on_the_canvas() {
     let mut app = util::editor_test_app();
@@ -741,10 +789,9 @@ fn a_panel_built_while_the_canvas_is_showing_opens_on_the_canvas() {
     );
 }
 
-/// The same rule through the machinery that rebuilds panels: adding a tab to
-/// the leaf tears the panel down and builds it again.
+/// Adding a tab to the viewport's group keeps the panel and its mode.
 #[test]
-fn a_rebuilt_leaf_brings_the_panel_back_on_the_canvas() {
+fn a_panel_keeps_its_mode_when_its_group_takes_a_tab() {
     use jackdaw_api::prelude::JackdawExtension as _;
     use jackdaw_panels::{DockView, LayoutGroup};
 
@@ -755,10 +802,7 @@ fn a_rebuilt_leaf_brings_the_panel_back_on_the_canvas() {
     );
     app.update();
 
-    app.world_mut().spawn((
-        jackdaw_panels::reconcile::DockTreeHost::default(),
-        Node::default(),
-    ));
+    app.world_mut().spawn(jackdaw_panels::EditorDock);
     let layout = LayoutGroup::new("center", [jackdaw::viewport::VIEWPORT_WINDOW_ID]);
     let viewport_tab = jackdaw_panels::dock::set_layout(app.world_mut(), &layout.into())
         .expect("a valid layout")[0];
@@ -775,14 +819,13 @@ fn a_rebuilt_leaf_brings_the_panel_back_on_the_canvas() {
     assert_eq!(
         DockView::of(app.world()).map(|dock| dock.group_tabs(viewport_tab).len()),
         Some(2),
-        "the group really did change, or the rebuild never happened",
+        "the group really did change",
     );
-    let rebuilt = only_panel(&mut app);
-    assert_ne!(rebuilt, before, "the reconciler built a fresh panel");
-    assert_showing(&app, rebuilt, ViewportMode::TwoD);
+    assert_eq!(only_panel(&mut app), before);
+    assert_showing(&app, before, ViewportMode::TwoD);
 }
 
-/// The one panel in the world, which a rebuild replaces with a new entity.
+/// The one panel in the world.
 fn only_panel(app: &mut App) -> Entity {
     let panels: Vec<Entity> = app
         .world_mut()

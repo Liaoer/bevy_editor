@@ -4846,9 +4846,7 @@ name = "jackdaw_panels"
 version = "0.21.0-dev"
 dependencies = [
  "bevy",
- "jackdaw_commands",
  "jackdaw_feathers",
- "lucide-icons",
  "serde",
  "serde_json",
 ]
@@ -4979,7 +4977,6 @@ dependencies = [
  "semver",
  "syn 2.0.119",
  "toml_edit",
- "tracing",
 ]
 
 [[package]]

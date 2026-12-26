@@ -7,11 +7,13 @@ use bevy::prelude::*;
 use bevy::tasks::{AsyncComputeTaskPool, Task, futures_lite::future};
 use bevy::window::{PrimaryWindow, RawHandleWrapper};
 use jackdaw_api::prelude::*;
+use jackdaw_project_build::bevy_features;
 use jackdaw_project_build::modules::ModuleCatalog;
 use jackdaw_releases::Channel;
 
 use super::jd::{self, JobKind};
 use super::model::{EditorFilter, ProjectFilter};
+use super::prepared_build::{PreparedBuild, PreparedBuildTools};
 use super::project_actions::{self, OpenChoice};
 use super::{
     ExtensionFilter, ExtensionItem, ExtensionsView, InstallForm, Launcher, LauncherDialog,
@@ -35,6 +37,8 @@ pub(super) fn add_to_extension(ctx: &mut ExtensionContext) {
         .register_operator::<LauncherNewProjectTemplateOp>()
         .register_operator::<LauncherNewProjectEditorOp>()
         .register_operator::<LauncherNewProjectModuleOp>()
+        .register_operator::<LauncherNewProjectBevyFeaturesOpenOp>()
+        .register_operator::<LauncherNewProjectBevyFeatureOp>()
         .register_operator::<LauncherNewProjectGitOp>()
         .register_operator::<LauncherNewProjectBrowseOp>()
         .register_operator::<LauncherNewProjectCreateOp>()
@@ -68,7 +72,12 @@ pub(super) fn add_to_extension(ctx: &mut ExtensionContext) {
         .register_operator::<LauncherExtensionsToggleOp>()
         .register_operator::<LauncherExtensionsRevertOp>()
         .register_operator::<LauncherExtensionsApplyOp>()
-        .register_operator::<LauncherInstallExtensionOp>();
+        .register_operator::<LauncherInstallExtensionOp>()
+        .register_operator::<LauncherPreparedBuildPauseOp>()
+        .register_operator::<LauncherPreparedBuildResumeOp>()
+        .register_operator::<LauncherPreparedBuildRetryOp>()
+        .register_operator::<LauncherPreparedBuildClearOp>()
+        .register_operator::<LauncherPreparedBuildLogOp>();
 }
 
 fn path_param(params: &OperatorParameters, id: &str) -> Option<PathBuf> {
@@ -540,6 +549,7 @@ pub fn launcher_new_project(
         .unwrap_or(form.template);
     let mut next = NewProjectForm {
         template,
+        bevy_features: template.bevy_features(),
         location: form.location.clone(),
         ..NewProjectForm::default()
     };
@@ -571,6 +581,7 @@ pub fn launcher_new_project_template(
     };
     if form.template != template {
         form.template = template;
+        form.bevy_features = template.bevy_features();
     }
     OperatorResult::Finished
 }
@@ -643,6 +654,85 @@ pub fn launcher_new_project_module(
     }
     if form.modules != modules {
         form.modules = modules;
+    }
+    OperatorResult::Finished
+}
+
+/// Show or hide the new project's Bevy features.
+#[operator(
+    id = "launcher.new_project_bevy_features_open",
+    leaves_history = true,
+    label = "Show Bevy Features",
+    description = "Show or hide the Bevy features the new project asks for.",
+    allows_undo = false,
+    params(enabled(bool, doc = "Shown or hidden."))
+)]
+pub fn launcher_new_project_bevy_features_open(
+    params: In<OperatorParameters>,
+    mut form: ResMut<NewProjectForm>,
+) -> OperatorResult {
+    let Some(enabled) = params.as_bool("enabled") else {
+        return OperatorResult::Cancelled;
+    };
+    if form.bevy_features_open != enabled {
+        form.bevy_features_open = enabled;
+    }
+    OperatorResult::Finished
+}
+
+/// Turn one of the new project's Bevy features on or off.
+#[operator(
+    id = "launcher.new_project_bevy_feature",
+    leaves_history = true,
+    label = "Set New Project Bevy Feature",
+    description = "Turn one of the Bevy features the new project asks for on or off. Features \
+                   Jackdaw turns on stay on.",
+    allows_undo = false,
+    params(
+        feature(
+            String,
+            doc = "A Bevy feature from the New project page's list, such as 3d."
+        ),
+        enabled(bool, doc = "On or off.")
+    )
+)]
+pub fn launcher_new_project_bevy_feature(
+    params: In<OperatorParameters>,
+    mut form: ResMut<NewProjectForm>,
+) -> OperatorResult {
+    let (Some(feature), Some(enabled)) = (params.as_str("feature"), params.as_bool("enabled"))
+    else {
+        warn!("launcher.new_project_bevy_feature: name a feature and whether it is enabled");
+        return OperatorResult::Cancelled;
+    };
+    if !bevy_features::GROUPS
+        .iter()
+        .any(|group| group.feature == feature)
+    {
+        warn!("launcher.new_project_bevy_feature: `{feature}` is not in the list");
+        return OperatorResult::Cancelled;
+    }
+    if form.template == Template::Extension {
+        return OperatorResult::Cancelled;
+    }
+    if form.editor.is_some() {
+        warn!(
+            "launcher.new_project_bevy_feature: another editor makes this project; choose Bevy features in it once the project is open"
+        );
+        return OperatorResult::Cancelled;
+    }
+    let catalog = bevy_features::BevyCatalog::new_game(&form.modules);
+    let state = form.bevy_features.state(feature, &catalog);
+    if state.is_locked() {
+        warn!(
+            "launcher.new_project_bevy_feature: {}",
+            state.note().unwrap_or_default()
+        );
+        return OperatorResult::Cancelled;
+    }
+    let next = form.bevy_features.with(feature, enabled, &catalog);
+    if form.bevy_features != next {
+        form.bevy_features = next;
     }
     OperatorResult::Finished
 }
@@ -1587,4 +1677,107 @@ fn refresh(world: &mut World) {
     if world.resource::<Launcher>().0 != data {
         world.resource_mut::<Launcher>().0 = data;
     }
+}
+
+/// Pause preparing Bevy.
+#[operator(
+    id = "launcher.prepared_build_pause",
+    leaves_history = true,
+    label = "Pause Preparing Bevy",
+    description = "Stop building the prepared Bevy build that new projects are filled from. \
+                   It stays paused across launches until resumed.",
+    allows_undo = false
+)]
+pub fn launcher_prepared_build_pause(
+    _: In<OperatorParameters>,
+    mut prepared: ResMut<PreparedBuild>,
+) -> OperatorResult {
+    if prepared.pause() {
+        OperatorResult::Finished
+    } else {
+        OperatorResult::Cancelled
+    }
+}
+
+/// Resume preparing Bevy.
+#[operator(
+    id = "launcher.prepared_build_resume",
+    leaves_history = true,
+    label = "Resume Preparing Bevy",
+    description = "Build the prepared Bevy build that new projects are filled from, carrying \
+                   on from what an earlier build finished.",
+    allows_undo = false
+)]
+pub fn launcher_prepared_build_resume(
+    _: In<OperatorParameters>,
+    mut prepared: ResMut<PreparedBuild>,
+    tools: Res<PreparedBuildTools>,
+) -> OperatorResult {
+    if prepared.resume(*tools) {
+        OperatorResult::Finished
+    } else {
+        OperatorResult::Cancelled
+    }
+}
+
+/// Prepare Bevy again after a failure.
+#[operator(
+    id = "launcher.prepared_build_retry",
+    leaves_history = true,
+    label = "Retry Preparing Bevy",
+    description = "Build the prepared Bevy build again after it failed.",
+    allows_undo = false
+)]
+pub fn launcher_prepared_build_retry(
+    _: In<OperatorParameters>,
+    mut prepared: ResMut<PreparedBuild>,
+    tools: Res<PreparedBuildTools>,
+) -> OperatorResult {
+    if prepared.retry(*tools) {
+        OperatorResult::Finished
+    } else {
+        OperatorResult::Cancelled
+    }
+}
+
+/// Remove the prepared Bevy build.
+#[operator(
+    id = "launcher.prepared_build_clear",
+    leaves_history = true,
+    label = "Remove Prepared Bevy Build",
+    description = "Remove this editor's prepared Bevy build and pause preparing it until \
+                   resumed. Not while it builds.",
+    allows_undo = false
+)]
+pub fn launcher_prepared_build_clear(
+    _: In<OperatorParameters>,
+    mut prepared: ResMut<PreparedBuild>,
+    tools: Res<PreparedBuildTools>,
+) -> OperatorResult {
+    if prepared.clear(*tools) {
+        OperatorResult::Finished
+    } else {
+        OperatorResult::Cancelled
+    }
+}
+
+/// Open the prepared Bevy build's log.
+#[operator(
+    id = "launcher.prepared_build_log",
+    leaves_history = true,
+    label = "Open Prepared Bevy Build Log",
+    description = "Open the log of the prepared Bevy build with the system's viewer.",
+    allows_undo = false
+)]
+pub fn launcher_prepared_build_log(
+    _: In<OperatorParameters>,
+    prepared: Res<PreparedBuild>,
+) -> OperatorResult {
+    let Some(log) = prepared.log_path().filter(|log| log.is_file()) else {
+        return OperatorResult::Cancelled;
+    };
+    if let Err(error) = jackdaw_editor_core::project_window::open_with_desktop(&log) {
+        warn!("launcher.prepared_build_log: {}: {error}", log.display());
+    }
+    OperatorResult::Finished
 }

@@ -303,7 +303,7 @@ pub(super) fn spawn_pad(
     cmd.spawn((
         Cursor(pad),
         mark(Vec2::ZERO, Vec2::splat(7.0)),
-        BackgroundColor(tokens::DOC_TAB_TOOL_ACCENT),
+        BackgroundColor(tokens::ACCENT_YELLOW),
         Pickable::IGNORE,
         ChildOf(pad),
     ));

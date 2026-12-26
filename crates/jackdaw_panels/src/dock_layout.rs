@@ -3,9 +3,6 @@
 
 use bevy::ui_widgets::{ControlOrientation, DockError};
 
-use crate::area::DockAreaStyle;
-use crate::tree::{DockLeaf, DockNode, DockSplit, DockTree, NodeId, SplitAxis};
-
 /// A dock layout: tab groups, and the splits that place them side by side.
 #[derive(Clone, Debug, PartialEq)]
 pub enum DockLayout {
@@ -74,12 +71,38 @@ impl DockLayout {
         }
     }
 
-    /// The dock tree this layout describes, with tab ids given in layout order.
-    pub fn build(&self) -> Result<DockTree, LayoutError> {
-        self.validate()?;
-        let mut tree = DockTree::new();
-        tree.root = insert(&mut tree, self, None);
-        Ok(tree)
+    /// Whether a tab of the layout shows `window_id`.
+    pub fn names_window(&self, window_id: &str) -> bool {
+        (self.groups().iter()).any(|group| group.tabs.iter().any(|tab| tab.window_id == window_id))
+    }
+
+    /// Show `to` in every tab showing `from`. A group left with two tabs
+    /// showing `to` alone keeps the first, in front when either was.
+    pub fn rename_window(&mut self, from: &str, to: &str) {
+        self.for_each_group(&mut |group| group.rename_window(from, to));
+    }
+
+    /// Close every tab showing `window_id`.
+    pub fn remove_window(&mut self, window_id: &str) {
+        self.for_each_group(&mut |group| {
+            let len = group.tabs.len();
+            let before = (group.tabs[..group.front.min(len)].iter())
+                .filter(|tab| tab.window_id == window_id)
+                .count();
+            group.tabs.retain(|tab| tab.window_id != window_id);
+            group.front = (group.front - before).min(group.tabs.len().saturating_sub(1));
+        });
+    }
+
+    fn for_each_group(&mut self, f: &mut impl FnMut(&mut LayoutGroup)) {
+        match self {
+            Self::Group(group) => f(group),
+            Self::Split(split) => {
+                for (_, child) in &mut split.children {
+                    child.for_each_group(f);
+                }
+            }
+        }
     }
 
     pub(crate) fn validate(&self) -> Result<(), LayoutError> {
@@ -139,6 +162,11 @@ pub enum LayoutError {
     TooManyNodes,
     /// Bevy's dock refused an edit.
     Dock(DockError),
+    /// A saved dock was written by a later editor, in a version this one
+    /// does not know.
+    NewerVersion(u64),
+    /// A saved dock is not in the form this editor writes.
+    Unreadable(String),
 }
 
 impl std::fmt::Display for LayoutError {
@@ -164,6 +192,13 @@ impl std::fmt::Display for LayoutError {
             Self::TooDeep => write!(f, "the dock tree nests splits too deep"),
             Self::TooManyNodes => write!(f, "the dock tree holds too many nodes"),
             Self::Dock(error) => write!(f, "the dock refused an edit: {error}"),
+            Self::NewerVersion(version) => {
+                write!(
+                    f,
+                    "the layout was saved by a later editor, as version {version}"
+                )
+            }
+            Self::Unreadable(reason) => write!(f, "the saved layout cannot be read: {reason}"),
         }
     }
 }
@@ -205,6 +240,35 @@ impl LayoutGroup {
         self
     }
 
+    fn rename_window(&mut self, from: &str, to: &str) {
+        if !self.tabs.iter().any(|tab| tab.window_id == from) {
+            return;
+        }
+        let front = self.front;
+        let mut kept: Vec<LayoutTab> = Vec::with_capacity(self.tabs.len());
+        let mut survivor = None;
+        for (index, mut tab) in std::mem::take(&mut self.tabs).into_iter().enumerate() {
+            if tab.window_id == from {
+                tab.window_id = to.to_string();
+            }
+            let alone = tab.window_id == to && tab.payload.is_none();
+            if alone && let Some(first) = survivor {
+                if index == front {
+                    self.front = first;
+                }
+                continue;
+            }
+            if alone {
+                survivor = Some(kept.len());
+            }
+            if index == front {
+                self.front = kept.len();
+            }
+            kept.push(tab);
+        }
+        self.tabs = kept;
+    }
+
     /// Put the first tab showing `window_id` in front.
     pub fn fronting(mut self, window_id: &str) -> Result<Self, LayoutError> {
         let Some(index) = self.tabs.iter().position(|tab| tab.window_id == window_id) else {
@@ -218,76 +282,6 @@ impl LayoutGroup {
     }
 }
 
-fn insert(
-    tree: &mut DockTree,
-    layout: &DockLayout,
-    parent: Option<ControlOrientation>,
-) -> Option<NodeId> {
-    match layout {
-        DockLayout::Group(group) => Some(insert_group(tree, group, parent)),
-        DockLayout::Split(split) => insert_children(tree, split.orientation, &split.children),
-    }
-}
-
-/// Inserts `children` as splits of two, the first child against the rest.
-fn insert_children(
-    tree: &mut DockTree,
-    orientation: ControlOrientation,
-    children: &[(f32, DockLayout)],
-) -> Option<NodeId> {
-    let ((share, first), rest) = children.split_first()?;
-    let a = insert(tree, first, Some(orientation));
-    let b = insert_children(tree, orientation, rest);
-    let Some(a) = a else {
-        return b;
-    };
-    let Some(b) = b else {
-        return Some(a);
-    };
-    let share = f64::from(*share);
-    let rest_share: f64 = rest.iter().map(|(size, _)| f64::from(*size)).sum();
-    let axis = match orientation {
-        ControlOrientation::Horizontal => SplitAxis::Horizontal,
-        ControlOrientation::Vertical => SplitAxis::Vertical,
-    };
-    Some(tree.insert(DockNode::Split(DockSplit {
-        axis,
-        fraction: (share / (share + rest_share)) as f32,
-        a,
-        b,
-    })))
-}
-
-fn insert_group(
-    tree: &mut DockTree,
-    group: &LayoutGroup,
-    parent: Option<ControlOrientation>,
-) -> NodeId {
-    let mut leaf = DockLeaf::new(group.area.clone(), area_style(group, parent))
-        .with_windows(group.tabs.iter().map(|tab| tab.window_id.clone()).collect());
-    leaf.persistent = group.persistent;
-    let id = tree.insert(DockNode::Leaf(leaf));
-    if let Some(leaf) = tree.get_mut(id).and_then(DockNode::as_leaf_mut) {
-        for (entry, tab) in leaf.windows.iter_mut().zip(&group.tabs) {
-            entry.payload = tab.payload.clone();
-            entry.title = tab.payload.as_deref().and_then(crate::dock::document_title);
-        }
-        if let Some(front) = leaf.windows.get(group.front) {
-            leaf.active = Some(front.id);
-        }
-    }
-    id
-}
-
-/// The bottom dock stacked under the rest shows as a column of window icons.
-fn area_style(group: &LayoutGroup, parent: Option<ControlOrientation>) -> DockAreaStyle {
-    if group.area == "bottom_dock" && parent == Some(ControlOrientation::Vertical) {
-        DockAreaStyle::IconSidebar
-    } else {
-        DockAreaStyle::TabBar
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -297,81 +291,20 @@ mod tests {
     }
 
     #[test]
-    fn a_row_of_three_gives_each_child_its_share() {
-        let layout = DockLayout::row([
-            (0.2, group("left", &["a"])),
-            (0.5, group("center", &["b"])),
-            (0.3, group("right", &["c"])),
-        ]);
-        let tree = layout.build().expect("a valid layout");
-        let root = tree.root.and_then(|root| tree.get(root));
-        let root = root.and_then(DockNode::as_split).expect("a split");
-        assert_eq!(root.axis, SplitAxis::Horizontal);
-        assert!((root.fraction - 0.2).abs() < 1e-6);
-        let rest = tree
-            .get(root.b)
-            .and_then(DockNode::as_split)
-            .expect("a split");
-        assert!((rest.fraction - 0.5 / 0.8).abs() < 1e-6);
-    }
-
-    #[test]
-    fn tabs_are_numbered_in_layout_order_with_the_chosen_one_in_front() {
-        let layout = DockLayout::column([
-            (0.5, group("top", &["a", "b"])),
-            (
-                0.5,
-                LayoutGroup::new("bottom", ["c", "d"])
-                    .fronting("d")
-                    .expect("the group holds d")
-                    .into(),
-            ),
-        ]);
-        let tree = layout.build().expect("a valid layout");
-        let order: Vec<(String, u64)> = layout
-            .groups()
-            .iter()
-            .flat_map(|group| {
-                let leaf = tree.find_by_area_id(&group.area).expect("the group");
-                let leaf = tree.get(leaf).and_then(DockNode::as_leaf).expect("a leaf");
-                leaf.tabs()
-                    .map(|(window, tab)| (window.to_string(), tab.0))
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        let expected =
-            [("a", 1), ("b", 2), ("c", 3), ("d", 4)].map(|(window, tab)| (window.to_string(), tab));
-        assert_eq!(order, expected);
-        let bottom = tree.find_by_area_id("bottom").expect("the bottom group");
-        let bottom = tree
-            .get(bottom)
-            .and_then(DockNode::as_leaf)
-            .expect("a leaf");
-        assert_eq!(bottom.active.map(|tab| tab.0), Some(4));
-    }
-
-    #[test]
-    fn a_document_tab_carries_its_payload_and_is_titled_by_its_file_name() {
-        let mut layout = LayoutGroup::new("bottom_dock", ["tileset"]);
-        layout.tabs[0].payload = Some("tiles/grass.tileset.ron".to_string());
-        let tree = DockLayout::from(layout).build().expect("a valid layout");
-        let (_, entry) = tree.tabs().next().expect("a tab");
-        assert_eq!(entry.payload.as_deref(), Some("tiles/grass.tileset.ron"));
-        assert_eq!(entry.title.as_deref(), Some("grass.tileset.ron"));
-    }
-
-    #[test]
     fn a_layout_with_a_bad_share_an_empty_split_or_a_missing_front_is_refused() {
         for share in [0.0, -1.0, f32::NAN, f32::INFINITY] {
             let layout = DockLayout::row([(share, group("left", &["a"]))]);
-            assert!(matches!(layout.build(), Err(LayoutError::InvalidShare(_))));
+            assert!(matches!(
+                layout.build_bevy(),
+                Err(LayoutError::InvalidShare(_))
+            ));
         }
         let nested = DockLayout::row([(1.0, DockLayout::column([]))]);
-        assert_eq!(nested.build().err(), Some(LayoutError::EmptySplit));
+        assert_eq!(nested.build_bevy().err(), Some(LayoutError::EmptySplit));
         let mut past_the_end = LayoutGroup::new("left", ["a"]);
         past_the_end.front = 1;
         assert!(matches!(
-            DockLayout::from(past_the_end).build(),
+            DockLayout::from(past_the_end).build_bevy(),
             Err(LayoutError::FrontOutOfRange { front: 1, .. })
         ));
         assert!(matches!(
@@ -379,6 +312,9 @@ mod tests {
             Err(LayoutError::MissingFrontWindow { .. })
         ));
         let empty = DockLayout::from(LayoutGroup::new("left", Vec::<String>::new()));
-        assert!(empty.build().is_ok(), "an empty group has nothing to front");
+        assert!(
+            empty.build_bevy().is_ok(),
+            "an empty group has nothing to front"
+        );
     }
 }

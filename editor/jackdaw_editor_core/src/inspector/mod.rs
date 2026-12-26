@@ -113,8 +113,7 @@ impl Displayable for Name {
             .insert(jackdaw_feathers::text_edit::text_edit(
                 jackdaw_feathers::text_edit::TextEditProps::default()
                     .with_placeholder("Name...")
-                    .with_default_value(self.to_string())
-                    .allow_empty(),
+                    .with_default_value(self.to_string()),
             ))
             .insert(NameFieldInput(source));
     }
@@ -173,7 +172,6 @@ impl Plugin for InspectorPlugin {
             .add_plugins(prefab_menu::plugin)
             .add_plugins(type_metadata_pane::plugin)
             .add_observer(material_card_routing::on_refresh_inspector_card_body)
-            .add_observer(component_picker::on_add_component_button_click)
             .add_observer(reflect_fields::on_checkbox_commit)
             .add_observer(reflect_fields::on_text_edit_commit)
             .add_observer(reflect_fields::on_numeric_value_change_f64)
@@ -280,7 +278,7 @@ fn persist_inspector_collapse(
 /// having to deselect and reselect the entity.
 fn refresh_name_field(world: &mut World) {
     use bevy::input_focus::InputFocus;
-    use jackdaw_feathers::text_edit::{TextEditDragging, TextEditValue, set_text_input_value};
+    use jackdaw_feathers::text_edit::{TextEditValue, set_text_input_value};
 
     // Gather (outer, source_entity, current_value) tuples.
     let mut targets: Vec<(Entity, Entity, String)> = Vec::new();
@@ -302,15 +300,9 @@ fn refresh_name_field(world: &mut World) {
         if current == expected {
             continue;
         }
-        // Walk outer -> children (and grandchildren) to find the wrapper.
-        let Some((wrapper_entity, inner_entity)) = find_text_edit_entities_local(world, outer)
-        else {
+        let Some(inner_entity) = find_text_edit_input(world, outer) else {
             continue;
         };
-        // Skip if the user is currently dragging or typing in this field.
-        if world.get::<TextEditDragging>(wrapper_entity).is_some() {
-            continue;
-        }
         if input_focus == Some(inner_entity) {
             continue;
         }
@@ -320,17 +312,17 @@ fn refresh_name_field(world: &mut World) {
     }
 }
 
-fn find_text_edit_entities_local(world: &World, outer_entity: Entity) -> Option<(Entity, Entity)> {
+fn find_text_edit_input(world: &World, outer_entity: Entity) -> Option<Entity> {
     use jackdaw_feathers::text_edit::TextEditWrapper;
     let children = world.get::<Children>(outer_entity)?;
     for child in children.iter() {
         if let Some(wrapper) = world.get::<TextEditWrapper>(child) {
-            return Some((child, wrapper.0));
+            return Some(wrapper.0);
         }
         if let Some(grandchildren) = world.get::<Children>(child) {
             for gc in grandchildren.iter() {
                 if let Some(wrapper) = world.get::<TextEditWrapper>(gc) {
-                    return Some((gc, wrapper.0));
+                    return Some(wrapper.0);
                 }
             }
         }
@@ -391,7 +383,7 @@ pub(super) struct ComponentPicker(pub Entity);
 
 /// Marker for the search input in the inspector.
 #[derive(Component)]
-pub(super) struct InspectorSearch;
+pub struct InspectorSearch;
 
 /// Stores the component short name on a `ComponentDisplay` for search filtering.
 #[derive(Component)]

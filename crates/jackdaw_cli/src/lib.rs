@@ -12,6 +12,8 @@
 //! run   [--project <path>]   Build, then launch the game standalone.
 //! setup                      Build the SDK into the cache (one-time).
 //! doctor                     Report SDK build prerequisites.
+//! warm [--status | --clear [--all]]
+//!                            Prepare Bevy once for new projects.
 //! ```
 
 #![expect(
@@ -26,7 +28,7 @@ use std::process::ExitCode;
 use jackdaw_project_build::bootstrap::{self, SetupProgress};
 use jackdaw_project_build::build_tools::CheckStatus;
 use jackdaw_project_build::{
-    BuildEvent, build_project_binary, build_project_dylib_with_cache, sdk_paths,
+    BuildEvent, build_project_binary, build_project_dylib_with_cache, sdk_paths, warm,
 };
 use jackdaw_schema::{read_schema, schema_path};
 
@@ -55,6 +57,196 @@ pub fn run_args(args: &[String]) -> ExitCode {
             eprintln!(
                 "jd: `{}` is not one of this library's commands; run `jd --help`",
                 other.unwrap_or_default()
+            );
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `jd warm [--status | --clear [--all]]`: build or resume the prepared Bevy
+/// build that new projects are filled from, report on every set, or remove
+/// sets. `prepare` scaffolds and pins the project it compiles.
+pub fn run_warm(args: &[String], prepare: &dyn Fn(&Path) -> Result<(), String>) -> ExitCode {
+    let set = match warm::WarmSet::current() {
+        Ok(set) => set,
+        Err(error) => {
+            eprintln!("jd warm: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let cargo = || jackdaw_env::user_toolchain_command("cargo");
+    run_warm_with(
+        args,
+        &set,
+        prepare,
+        &cargo,
+        jackdaw_env::process::interrupt_flag(),
+    )
+}
+
+/// [`run_warm`] for `set`, building with the cargo `cargo` returns and
+/// stopping once `cancel` is set.
+fn run_warm_with(
+    args: &[String],
+    set: &warm::WarmSet,
+    prepare: &dyn Fn(&Path) -> Result<(), String>,
+    cargo: &dyn Fn() -> std::process::Command,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> ExitCode {
+    if args.iter().any(|arg| arg == "--status") {
+        print_warm_status(set);
+        return ExitCode::SUCCESS;
+    }
+    if args.iter().any(|arg| arg == "--clear") {
+        return clear_warm(set, args.iter().any(|arg| arg == "--all"));
+    }
+    cmd_warm_build(set, prepare, cargo, cancel)
+}
+
+fn print_warm_status(set: &warm::WarmSet) {
+    println!("jd warm: {}", set.status().describe());
+    let sets = warm::list_sets(set.root(), set.key());
+    if sets.is_empty() {
+        println!("  run `jd warm` to make it");
+        return;
+    }
+    println!("  sets in {}:", set.root().display());
+    for info in sets {
+        let state = match (info.complete, &info.unusable) {
+            (true, Some(reason)) => format!("unusable ({reason})"),
+            (true, None) => "complete".to_string(),
+            (false, _) => "not finished".to_string(),
+        };
+        println!(
+            "  {} {}: editor {}, {}, {}, {}",
+            if info.current { "*" } else { "-" },
+            info.dir.file_name().unwrap_or_default().to_string_lossy(),
+            info.key.editor,
+            info.key.compiler(),
+            warm::human_bytes(info.size),
+            state
+        );
+    }
+    println!(
+        "  * is the set this editor and compiler use; `jd warm --clear --all` removes every set"
+    );
+}
+
+fn clear_warm(set: &warm::WarmSet, all: bool) -> ExitCode {
+    let sets = warm::list_sets(set.root(), set.key());
+    let size: u64 = sets
+        .iter()
+        .filter(|info| all || info.current)
+        .map(|info| info.size)
+        .sum();
+    let cleared = if all {
+        warm::clear_all(set.root()).map(|removed| removed.len())
+    } else {
+        set.clear()
+            .map(|()| usize::from(sets.iter().any(|info| info.current)))
+    };
+    match cleared {
+        Ok(0) => {
+            println!("jd warm: there was no prepared Bevy build to remove");
+            ExitCode::SUCCESS
+        }
+        Ok(count) => {
+            println!(
+                "jd warm: removed {count} prepared Bevy build{} ({})",
+                if count == 1 { "" } else { "s" },
+                warm::human_bytes(size)
+            );
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("jd warm: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn cmd_warm_build(
+    set: &warm::WarmSet,
+    prepare: &dyn Fn(&Path) -> Result<(), String>,
+    cargo: &dyn Fn() -> std::process::Command,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> ExitCode {
+    match set.status() {
+        warm::WarmStatus::Ready => {
+            println!("jd warm: {}", warm::WarmStatus::Ready.describe());
+            return ExitCode::SUCCESS;
+        }
+        status @ warm::WarmStatus::Unusable(_) => {
+            eprintln!("jd warm: {}", status.describe());
+            return ExitCode::FAILURE;
+        }
+        warm::WarmStatus::Missing
+        | warm::WarmStatus::Building
+        | warm::WarmStatus::Failed(_)
+        | warm::WarmStatus::Stale(_) => {}
+    }
+    println!(
+        "jd warm: preparing Bevy once for this editor and compiler; new projects then compile \
+         only their own code. This usually takes 10 to 15 minutes."
+    );
+    println!("  log: {}", set.log_path().display());
+    let started = std::time::Instant::now();
+    let mut total = None;
+    let mut printing_error = false;
+    let mut report = |event: SetupProgress| match event {
+        SetupProgress::Phase(phase) => println!("jd warm: {phase}"),
+        SetupProgress::Total(units) => total = Some(units),
+        SetupProgress::Compiled { done, .. } => {
+            if done % 25 == 0 {
+                match total {
+                    Some(total) => println!("  {done} of about {total} units"),
+                    None => println!("  {done} units"),
+                }
+            }
+        }
+        SetupProgress::Log(line) => {
+            if line.starts_with("error") {
+                printing_error = true;
+            } else if line.starts_with("warning") {
+                printing_error = false;
+            }
+            if printing_error {
+                eprintln!("{line}");
+            }
+        }
+    };
+    let result = set.build(
+        prepare,
+        cargo,
+        jackdaw_project_build::BuildLoad::Background,
+        cancel,
+        &mut report,
+    );
+    match result {
+        Ok(built) => {
+            for removed in &built.removed {
+                println!(
+                    "jd warm: removed {}, made with another compiler",
+                    removed.display()
+                );
+            }
+            println!(
+                "jd warm: done in {:.0} s, {} at {}",
+                started.elapsed().as_secs_f64(),
+                warm::human_bytes(set.size()),
+                set.dir().display()
+            );
+            ExitCode::SUCCESS
+        }
+        Err(warm::WarmBuildError::Cancelled) => {
+            eprintln!("jd warm: stopped; run `jd warm` again to carry on where it left off");
+            ExitCode::FAILURE
+        }
+        Err(error) => {
+            eprintln!("jd warm: {error}");
+            eprintln!(
+                "  the whole cargo output is in {}",
+                set.log_path().display()
             );
             ExitCode::FAILURE
         }
@@ -443,15 +635,23 @@ fn report_runtime_wiring(root: &Path, package_dir: &Path) -> bool {
             );
         }
     }
-    if wiring.pie_available() {
-        println!("  [ ok ] runtime feature: pie enabled");
+    if let Some(line) = pie_report(&wiring) {
+        println!("  [ ok ] {line}");
     } else {
         ok = false;
-        fail(
-            "runtime feature: jackdaw_runtime is missing the `pie` feature, so Play cannot \
-             reach the game",
-            &import_fix,
-        );
+        let (problem, fix) = pie_problem(&wiring, &import_fix);
+        fail(&problem, &fix);
+    }
+    match shipping_warning(&wiring) {
+        Some(warning) => println!("  [warn] {warning}"),
+        None if wiring.pie_via_feature => println!(
+            "  [ ok ] builds to ship: `cargo build --release --no-default-features` leaves \
+             Play's connection out"
+        ),
+        None => {}
+    }
+    if let Some(warning) = windows_linking_warning(&wiring, std::env::consts::OS) {
+        println!("  [warn] {warning}");
     }
     for removed in removed_feature_problems(root, package_dir) {
         ok = false;
@@ -485,6 +685,70 @@ fn report_runtime_wiring(root: &Path, package_dir: &Path) -> bool {
         );
     }
     ok
+}
+
+/// What `jd doctor` reports for a game whose dependency enables `pie`, or
+/// whose own feature such as `dev` does. `None` when neither does.
+fn pie_report(
+    wiring: &jackdaw_project_build::runtime_wiring::RuntimeWiring,
+) -> Option<&'static str> {
+    if wiring.pie_feature {
+        Some("runtime feature: pie enabled")
+    } else if wiring.pie_via_feature {
+        Some("runtime feature: pie enabled by the game's own features")
+    } else {
+        None
+    }
+}
+
+/// Why `jd doctor` fails a game without `pie`, and the fix.
+fn pie_problem(
+    wiring: &jackdaw_project_build::runtime_wiring::RuntimeWiring,
+    import_fix: &str,
+) -> (String, String) {
+    match &wiring.pie_off_by_default {
+        Some(feature) => (
+            format!(
+                "runtime feature: only the feature `{feature}` turns on `pie`, and the editor \
+                 builds the game with its default features, so Play cannot reach the game"
+            ),
+            format!("add \"{feature}\" to `default` under [features] in Cargo.toml"),
+        ),
+        None => (
+            "runtime feature: jackdaw_runtime is missing the `pie` feature, so Play cannot \
+             reach the game"
+                .to_string(),
+            import_fix.to_string(),
+        ),
+    }
+}
+
+/// The warning for a game whose `jackdaw_runtime` dependency lists `pie`
+/// itself, which a build to ship cannot leave out.
+fn shipping_warning(
+    wiring: &jackdaw_project_build::runtime_wiring::RuntimeWiring,
+) -> Option<&'static str> {
+    wiring.pie_feature.then_some(
+        "builds to ship: jackdaw_runtime lists `pie` itself, so `cargo build --release \
+         --no-default-features` still compiles in Play's connection; move it into a default \
+         `dev` feature as \"jackdaw_runtime/pie\"",
+    )
+}
+
+/// The warning for a game on `os` whose default features link Bevy as a
+/// shared library, which does not link on Windows without extra settings.
+fn windows_linking_warning(
+    wiring: &jackdaw_project_build::runtime_wiring::RuntimeWiring,
+    os: &str,
+) -> Option<String> {
+    let feature = wiring.dynamic_linking_by_default.as_ref()?;
+    (os == "windows").then(|| {
+        format!(
+            "dynamic linking: the feature `{feature}` links Bevy as a shared library, which on \
+             Windows fails to link with LNK1189 (more than 65535 exported symbols); remove \
+             \"bevy/dynamic_linking\" from `{feature}` under [features] in Cargo.toml"
+        )
+    })
 }
 
 /// A failed project check, with the command that fixes it.
@@ -592,8 +856,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
         Err(code) => return code,
     };
     println!("jackdaw run: launching {}", root.display());
-    let mut command = std::process::Command::new(&binary);
-    jackdaw_project_build::prepare_game_command(&mut command, &binary);
+    let mut command = jackdaw_project_build::game_command(&binary, &root.join(".jackdaw"));
     match command
         .current_dir(&root)
         .env("BEVY_ASSET_ROOT", &root)
@@ -659,7 +922,7 @@ fn build_project(
     // Both accounts of the build reach the reporter: rustc's diagnostics
     // parsed out of the JSON stream, and cargo's own stderr on a failure.
     let mut report = |event: BuildEvent| {
-        if let BuildEvent::Log(line) = event {
+        if let BuildEvent::Log(line) | BuildEvent::WaitingForBuildLock(line) = event {
             eprintln!("{line}");
         }
     };
@@ -797,8 +1060,103 @@ fn parse_project_arg(args: &[String]) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::{
-        SdkGrade, grade_sdk, parse_project_arg, removed_feature_problems, take_extension_cache,
+        SdkGrade, grade_sdk, parse_project_arg, pie_problem, pie_report, removed_feature_problems,
+        shipping_warning, take_extension_cache, windows_linking_warning,
     };
+    use jackdaw_project_build::runtime_wiring::RuntimeWiring;
+
+    #[cfg(unix)]
+    mod warm_command {
+        use std::path::Path;
+        use std::process::{Command, ExitCode};
+        use std::sync::atomic::AtomicBool;
+
+        use jackdaw_project_build::warm::{WarmKey, WarmSet, WarmStatus, list_sets};
+
+        const FAKE_CARGO: &str = r#"
+case "$1" in
+locate-project)
+  echo "$PWD/Cargo.toml" ;;
+build)
+  mkdir -p target/debug/build/serde/0f1a/fingerprint
+  if [ -f fail ]; then echo "error: boom" >&2; exit 101; fi
+  echo '{"reason":"compiler-artifact","target":{"name":"serde"},"fresh":false}' ;;
+esac
+"#;
+
+        fn fake_cargo() -> Command {
+            let mut command = Command::new("sh");
+            command.args(["-c", FAKE_CARGO, "sh"]);
+            command
+        }
+
+        fn prepare(dir: &Path) -> Result<(), String> {
+            std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
+            std::fs::write(
+                dir.join("Cargo.toml"),
+                "[package]\nname = \"prepared-bevy\"\n",
+            )
+            .map_err(|error| error.to_string())
+        }
+
+        fn key(rustc: &str) -> WarmKey {
+            WarmKey {
+                editor: "0.21".to_string(),
+                bevy: "3bd7fa05".to_string(),
+                rustc: rustc.to_string(),
+                cargo: "cargo 1.100.0".to_string(),
+                target: "x86_64-unknown-linux-gnu".to_string(),
+            }
+        }
+
+        fn run(args: &[&str], set: &WarmSet) -> ExitCode {
+            let args: Vec<String> = args.iter().map(|arg| (*arg).to_string()).collect();
+            super::super::run_warm_with(&args, set, &prepare, &fake_cargo, &AtomicBool::new(false))
+        }
+
+        #[test]
+        fn jd_warm_builds_reports_and_clears_its_sets() {
+            let root =
+                std::env::temp_dir().join(format!("jackdaw_cli_warm_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            let set = WarmSet::new(&root, key("rustc 1.100.1"));
+            let other = WarmSet::new(&root, key("rustc 1.99.0"));
+
+            assert_eq!(run(&[], &other), ExitCode::SUCCESS);
+            assert_eq!(run(&[], &set), ExitCode::SUCCESS);
+            assert_eq!(set.status(), WarmStatus::Ready);
+            assert!(
+                !other.dir().exists(),
+                "a set for another compiler goes once this one is ready"
+            );
+            assert_eq!(run(&["--status"], &set), ExitCode::SUCCESS);
+
+            let older_editor = WarmSet::new(
+                &root,
+                WarmKey {
+                    editor: "0.20".to_string(),
+                    ..key("rustc 1.100.1")
+                },
+            );
+            assert_eq!(run(&[], &older_editor), ExitCode::SUCCESS);
+            assert!(
+                set.dir().exists(),
+                "another editor's build leaves this set alone"
+            );
+            assert_eq!(run(&["--clear"], &set), ExitCode::SUCCESS);
+            assert!(!set.dir().exists());
+            assert_eq!(list_sets(&root, set.key()).len(), 1);
+            assert_eq!(run(&["--clear", "--all"], &set), ExitCode::SUCCESS);
+            assert!(list_sets(&root, set.key()).is_empty());
+
+            std::fs::create_dir_all(set.project_dir()).unwrap();
+            prepare(&set.project_dir()).unwrap();
+            std::fs::write(set.project_dir().join("fail"), "").unwrap();
+            assert_eq!(run(&[], &set), ExitCode::FAILURE);
+            assert!(matches!(set.status(), WarmStatus::Failed(_)));
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
 
     #[test]
     fn extension_cache_preserves_the_project_argument() {
@@ -863,6 +1221,56 @@ mod tests {
     fn current_runtime_features_are_no_problem() {
         let root = game_with_runtime("current-features", "\"navmesh\", \"pie\"");
         assert!(removed_feature_problems(&root, &root).is_empty());
+    }
+
+    #[test]
+    fn pie_on_the_dependency_or_through_a_dev_feature_both_pass() {
+        let on_dependency = RuntimeWiring {
+            pie_feature: true,
+            ..RuntimeWiring::default()
+        };
+        let through_dev = RuntimeWiring {
+            pie_via_feature: true,
+            ..RuntimeWiring::default()
+        };
+        assert!(pie_report(&on_dependency).is_some());
+        assert!(pie_report(&through_dev).is_some());
+        assert_eq!(pie_report(&RuntimeWiring::default()), None);
+        assert!(shipping_warning(&on_dependency).is_some());
+        assert_eq!(shipping_warning(&through_dev), None);
+    }
+
+    #[test]
+    fn pie_only_in_a_feature_off_by_default_fails_with_the_feature_to_turn_on() {
+        let wiring = RuntimeWiring {
+            pie_off_by_default: Some("editor".to_string()),
+            ..RuntimeWiring::default()
+        };
+        assert_eq!(pie_report(&wiring), None);
+        let (problem, fix) = pie_problem(&wiring, "jd import --apply .");
+        assert!(problem.contains("`editor`"), "{problem}");
+        assert_eq!(
+            fix,
+            "add \"editor\" to `default` under [features] in Cargo.toml"
+        );
+    }
+
+    #[test]
+    fn dynamic_linking_by_default_is_warned_about_on_windows_only() {
+        let wiring = RuntimeWiring {
+            dynamic_linking_by_default: Some("dev".to_string()),
+            ..RuntimeWiring::default()
+        };
+        let warning = windows_linking_warning(&wiring, "windows").unwrap();
+        assert!(
+            warning.contains("LNK1189") && warning.contains("`dev`"),
+            "{warning}"
+        );
+        assert_eq!(windows_linking_warning(&wiring, "linux"), None);
+        assert_eq!(
+            windows_linking_warning(&RuntimeWiring::default(), "windows"),
+            None
+        );
     }
 
     #[test]

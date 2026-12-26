@@ -2,9 +2,12 @@
 //! location, and what creating it will write.
 
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use bevy::feathers::controls::{
-    ButtonVariant, FeathersMenu, FeathersMenuButton, FeathersMenuItem, FeathersMenuPopup,
+    ButtonVariant, FeathersDisclosureToggle, FeathersMenu, FeathersMenuButton, FeathersMenuItem,
+    FeathersMenuPopup,
 };
 use bevy::feathers::theme::ThemedText;
 use bevy::input_focus::tab_navigation::TabGroup;
@@ -15,9 +18,11 @@ use bevy::ui_widgets::Button;
 use jackdaw_feathers::button::ButtonOperatorCall;
 use jackdaw_feathers::icons::Icon;
 use jackdaw_feathers::tokens;
+use jackdaw_project_build::bevy_features::{self, BevyCatalog, FeatureGroup};
 use jackdaw_project_build::modules::ModuleCatalog;
 
 use super::super::model::{editor_chip, version_label};
+use super::super::prepared_build::{PreparedBuildState, PreparedProgress};
 use super::super::ui::{self, Tone};
 use super::super::{Launcher, LauncherField, NewProjectForm, Template, jd};
 use super::TextSlot;
@@ -29,6 +34,7 @@ pub enum NewProjectRegion {
     Editor,
     Templates,
     Modules,
+    BevyFeatures,
     Extensions,
     Details,
     Git,
@@ -44,12 +50,20 @@ impl NewProjectRegion {
             Self::Editor => before.editor != now.editor,
             Self::Templates | Self::Details | Self::Extensions => before.template != now.template,
             Self::Modules => before.template != now.template || before.modules != now.modules,
+            Self::BevyFeatures => {
+                before.template != now.template
+                    || before.editor != now.editor
+                    || before.modules != now.modules
+                    || before.bevy_features != now.bevy_features
+                    || before.bevy_features_open != now.bevy_features_open
+            }
             Self::Git => before.git != now.git,
             Self::Preview => {
                 before.name != now.name
                     || before.location != now.location
                     || before.template != now.template
                     || before.modules != now.modules
+                    || before.bevy_features != now.bevy_features
                     || before.editor != now.editor
                     || before.git != now.git
             }
@@ -59,7 +73,7 @@ impl NewProjectRegion {
 }
 
 fn label(text: &'static str) -> impl Scene {
-    ui::text(text, tokens::TEXT_SIZE_SM, tokens::DOC_TAB_INACTIVE_LABEL)
+    ui::text(text, tokens::TEXT_SIZE_SM, tokens::TEXT_SUBTLE)
 }
 
 pub fn page() -> impl Scene {
@@ -115,6 +129,8 @@ pub fn page() -> impl Scene {
                     --
                     ~{NewProjectRegion::Modules} Node { flex_direction: FlexDirection::Column, row_gap: px(6) }
                     --
+                    ~{NewProjectRegion::BevyFeatures} Node { flex_direction: FlexDirection::Column, row_gap: px(6) }
+                    --
                     ~{NewProjectRegion::Extensions} Node { flex_direction: FlexDirection::Column, row_gap: px(6) }
                 ]
                 --
@@ -157,6 +173,9 @@ pub fn page() -> impl Scene {
                     --
                     @{ui::spacer()}
                     --
+                    PreparedBuildNote
+                    Node { flex_direction: FlexDirection::Column }
+                    --
                     ~{NewProjectRegion::Footer} Node { flex_direction: FlexDirection::Column, row_gap: px(6) }
                 ]
             ]
@@ -175,6 +194,7 @@ pub fn region(
         NewProjectRegion::Editor => ui::boxed(editor_picker(launcher, form)),
         NewProjectRegion::Templates => ui::boxed(templates(form)),
         NewProjectRegion::Modules => ui::boxed(modules(form, catalog)),
+        NewProjectRegion::BevyFeatures => ui::boxed(bevy_features(form)),
         NewProjectRegion::Extensions => ui::boxed(extensions(form, catalog)),
         NewProjectRegion::Details => ui::boxed(details(form)),
         NewProjectRegion::Git => ui::boxed(ui::checkbox(
@@ -336,7 +356,7 @@ fn modules(
             if let Some(reason) = unavailable {
                 text.push(ui::boxed(ui::note(
                     format!("Not compatible: {reason}."),
-                    tokens::DOC_TAB_INACTIVE_LABEL,
+                    tokens::TEXT_SUBTLE,
                 )));
             }
             let disabled = unavailable.is_some();
@@ -375,6 +395,100 @@ fn modules(
             }
             BackgroundColor(tokens::ELEVATED_BG)
             Children [ {rows} ]
+        ]
+    }
+}
+
+/// The Bevy features the game asks for, under a disclosure that starts closed.
+fn bevy_features(form: &NewProjectForm) -> impl Scene {
+    let open = form.bevy_features_open;
+    let mut body: ui::Scenes = Vec::new();
+    if open {
+        body.push(ui::boxed(ui::note(
+            bevy_features::REBUILD_NOTE,
+            tokens::TEXT_SECONDARY,
+        )));
+        if form.editor.is_some() {
+            body.push(ui::boxed(ui::note(
+                "Choose them in that editor once the project is open: File > Bevy Features.",
+                tokens::TEXT_SECONDARY,
+            )));
+        } else {
+            let catalog = BevyCatalog::new_game(&form.modules);
+            for group in bevy_features::groups(&catalog) {
+                body.push(ui::boxed(bevy_feature_row(form, group, &catalog)));
+            }
+        }
+    }
+    let shown = form.template != Template::Extension;
+    let toggle = ui::ToggleOperatorCall(ButtonOperatorCall::new(
+        "launcher.new_project_bevy_features_open",
+    ));
+    let summary = if form.editor.is_some() {
+        String::new()
+    } else {
+        form.bevy_features
+            .describe(&BevyCatalog::new_game(&form.modules))
+    };
+    bsn! {
+        BevyFeaturesSection
+        Node {
+            display: {if shown { Display::Flex } else { Display::None }},
+            flex_direction: FlexDirection::Column,
+            row_gap: px(6),
+        }
+        Children [
+            Node { flex_direction: FlexDirection::Row, column_gap: px(8), align_items: AlignItems::Center }
+            Children [
+                @FeathersDisclosureToggle
+                ~{toggle}
+                @{ui::toggle_state(open, false)}
+                --
+                @{label("Bevy features")}
+                --
+                @{ui::dim(summary)}
+            ]
+            --
+            Node {
+                display: {if open { Display::Flex } else { Display::None }},
+                flex_direction: FlexDirection::Column,
+                row_gap: px(2),
+                padding: UiRect::axes(px(10), px(6)),
+                border_radius: BorderRadius::all(px(4)),
+            }
+            BackgroundColor(tokens::ELEVATED_BG)
+            Children [ {body} ]
+        ]
+    }
+}
+
+/// Marks the New project page's Bevy features section.
+#[derive(Component, Default, Clone)]
+pub struct BevyFeaturesSection;
+
+fn bevy_feature_row(
+    form: &NewProjectForm,
+    group: FeatureGroup,
+    catalog: &BevyCatalog,
+) -> impl Scene {
+    let state = form.bevy_features.state(group.feature, catalog);
+    let call = ButtonOperatorCall::new("launcher.new_project_bevy_feature")
+        .with_param("feature", group.feature);
+    let mut text: ui::Scenes = vec![ui::boxed(ui::note(group.detail, tokens::TEXT_SECONDARY))];
+    if let Some(note) = state.note() {
+        text.push(ui::boxed(ui::note(note, tokens::TEXT_SUBTLE)));
+    }
+    bsn! {
+        Node {
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::Center,
+            column_gap: px(8),
+            min_height: px(30),
+        }
+        Children [
+            Node { min_width: px(180), flex_shrink: 0.0 } Children [ @{ui::checkbox(group.label, state.is_on(), state.is_locked(), call)} ]
+            --
+            @{ui::fill(text)}
         ]
     }
 }
@@ -491,10 +605,16 @@ pub fn will_write(launcher: &Launcher, form: &NewProjectForm) -> Vec<String> {
         ];
     }
     let catalog = ModuleCatalog::builtin();
-    let mut crates = vec![
-        format!("bevy {bevy}"),
-        format!("jackdaw_runtime {}", version_label(&version)),
-    ];
+    let bevy = if form.editor.is_some() || form.bevy_features == form.template.bevy_features() {
+        format!("bevy {bevy}")
+    } else {
+        format!(
+            "bevy {bevy} ({})",
+            form.bevy_features
+                .describe(&BevyCatalog::new_game(&form.modules))
+        )
+    };
+    let mut crates = vec![bevy, format!("jackdaw_runtime {}", version_label(&version))];
     for id in &form.modules {
         if let Some(module) = catalog.get(id) {
             for dependency in &module.crates {
@@ -552,6 +672,61 @@ fn preview(launcher: &Launcher, form: &NewProjectForm) -> impl Scene {
     }
 }
 
+/// Where the page says that a new game will not be filled from the prepared
+/// Bevy build.
+#[derive(Component, Default, Clone)]
+pub struct PreparedBuildNote;
+
+/// The line the page shows when a game created now compiles Bevy on its
+/// first build, because the prepared Bevy build is not ready. `paused` is
+/// whether the person paused preparing it.
+pub fn prepared_note(
+    state: &PreparedBuildState,
+    progress: &PreparedProgress,
+    paused: bool,
+    form: &NewProjectForm,
+) -> Option<String> {
+    let filled_here = form.template.kind() == jackdaw_editor_core::scaffold::TemplateKind::Game
+        && form.editor.is_none();
+    if !filled_here {
+        return None;
+    }
+    match state {
+        PreparedBuildState::Unknown | PreparedBuildState::Ready { .. } => None,
+        PreparedBuildState::Building | PreparedBuildState::Waiting | PreparedBuildState::Paused => {
+            let count = progress
+                .count()
+                .map(|count| format!(" ({count})"))
+                .unwrap_or_default();
+            let next = if paused {
+                "Preparing Bevy is paused and resumes from the Projects page."
+            } else {
+                "Wait for the prepared build to skip that. Preparing Bevy carries on when you \
+                 come back here."
+            };
+            Some(format!(
+                "The prepared Bevy build is not ready yet{count}. A game created now compiles \
+                 Bevy itself on its first build. {next}"
+            ))
+        }
+        PreparedBuildState::Missing
+        | PreparedBuildState::Failed { .. }
+        | PreparedBuildState::Stale { .. }
+        | PreparedBuildState::Unusable
+        | PreparedBuildState::NotApplicable { .. } => Some(
+            "There is no prepared Bevy build, so this game compiles Bevy itself on its first \
+             build."
+                .to_string(),
+        ),
+    }
+}
+
+/// The log line after a game was created without the prepared Bevy build,
+/// naming why.
+pub fn unfilled_status(reason: &str) -> String {
+    format!("Created without the prepared Bevy build ({reason}), so its first build compiles Bevy.")
+}
+
 /// The New project page's Create button.
 #[derive(Component, Default, Clone)]
 pub struct CreateProjectButton;
@@ -582,7 +757,22 @@ fn footer(form: &NewProjectForm) -> impl Scene {
 
 /// A project being scaffolded by this editor.
 #[derive(Resource)]
-pub struct NewProjectTask(Task<Result<PathBuf, String>>);
+pub struct NewProjectTask {
+    /// The project, and the log line when the prepared Bevy build was not
+    /// copied into it.
+    task: Task<Result<(PathBuf, Option<String>), String>>,
+    /// How much of the prepared Bevy build has been copied into it, or
+    /// [`NOT_COPYING`].
+    fill_percent: Arc<AtomicU8>,
+}
+
+/// [`NewProjectTask::fill_percent`] before a copy starts.
+const NOT_COPYING: u8 = u8::MAX;
+
+/// The page's status line while the prepared Bevy build is copied.
+fn copying_status(percent: u8) -> String {
+    format!("Copying the prepared Bevy build, {percent}%")
+}
 
 /// Create the project `form` describes and open it: with this editor's own
 /// templates, or with the chosen install's `jd new`.
@@ -651,18 +841,34 @@ pub fn create_project(world: &mut World, form: NewProjectForm) {
         }
         None => {
             let location = form.location.clone();
+            let features = (form.template != Template::Extension
+                && form.bevy_features != form.template.bevy_features())
+            .then(|| form.bevy_features.clone());
+            let percent = Arc::new(AtomicU8::new(NOT_COPYING));
+            let copied = Arc::clone(&percent);
             let task = AsyncComputeTaskPool::get().spawn(async move {
-                crate::new_project::scaffold_project_with(
+                crate::new_project::scaffold_project_reporting(
                     &name,
                     &location,
                     form.template.kind(),
                     &form.modules,
                     form.template.starter(),
                     form.git,
+                    features.as_ref(),
+                    &mut |progress| copied.store(progress.percent(), Ordering::Relaxed),
                 )
+                .map(|(dest, report)| {
+                    let unfilled = report
+                        .and_then(|report| report.copy.err())
+                        .map(|reason| unfilled_status(&reason));
+                    (dest, unfilled)
+                })
                 .map_err(|error| error.to_string())
             });
-            world.insert_resource(NewProjectTask(task));
+            world.insert_resource(NewProjectTask {
+                task,
+                fill_percent: percent,
+            });
             set_status(world, None, true);
         }
     }
@@ -683,12 +889,19 @@ pub fn poll_new_project(world: &mut World) {
     let Some(mut task) = world.get_resource_mut::<NewProjectTask>() else {
         return;
     };
-    let Some(result) = future::block_on(future::poll_once(&mut task.0)) else {
+    let Some(result) = future::block_on(future::poll_once(&mut task.task)) else {
+        let percent = task.fill_percent.load(Ordering::Relaxed);
+        if percent != NOT_COPYING {
+            set_status(world, Some(copying_status(percent)), true);
+        }
         return;
     };
     world.remove_resource::<NewProjectTask>();
     match result {
-        Ok(dest) => {
+        Ok((dest, unfilled)) => {
+            if let Some(line) = unfilled {
+                info!("{}: {line}", dest.display());
+            }
             set_status(world, None, false);
             let name = dest
                 .file_name()
@@ -698,5 +911,89 @@ pub fn poll_new_project(world: &mut World) {
             super::super::open_project(world, dest);
         }
         Err(error) => set_status(world, Some(error), false),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_game_made_while_bevy_is_prepared_is_told_the_count_and_the_choice() {
+        let form = NewProjectForm::default();
+        let progress = PreparedProgress {
+            done: 212,
+            total: Some(523),
+            phase: None,
+            minutes: 3,
+        };
+        assert_eq!(
+            prepared_note(&PreparedBuildState::Building, &progress, false, &form).as_deref(),
+            Some(
+                "The prepared Bevy build is not ready yet (212 of 523). A game created now \
+                 compiles Bevy itself on its first build. Wait for the prepared build to skip \
+                 that. Preparing Bevy carries on when you come back here."
+            )
+        );
+        assert_eq!(
+            prepared_note(&PreparedBuildState::Paused, &progress, true, &form).as_deref(),
+            Some(
+                "The prepared Bevy build is not ready yet (212 of 523). A game created now \
+                 compiles Bevy itself on its first build. Preparing Bevy is paused and resumes \
+                 from the Projects page."
+            )
+        );
+        assert_eq!(
+            prepared_note(
+                &PreparedBuildState::Ready { size: 1 },
+                &progress,
+                false,
+                &form
+            ),
+            None
+        );
+        assert_eq!(
+            prepared_note(&PreparedBuildState::Unknown, &progress, false, &form),
+            None
+        );
+        assert_eq!(
+            prepared_note(&PreparedBuildState::Missing, &progress, false, &form).as_deref(),
+            Some(
+                "There is no prepared Bevy build, so this game compiles Bevy itself on its first build."
+            )
+        );
+        let extension = NewProjectForm {
+            template: Template::Extension,
+            ..NewProjectForm::default()
+        };
+        assert_eq!(
+            prepared_note(&PreparedBuildState::Building, &progress, false, &extension),
+            None
+        );
+        let elsewhere = NewProjectForm {
+            editor: Some("0.20.0".into()),
+            ..NewProjectForm::default()
+        };
+        assert_eq!(
+            prepared_note(&PreparedBuildState::Building, &progress, false, &elsewhere),
+            None
+        );
+    }
+
+    #[test]
+    fn a_game_made_without_the_prepared_build_names_why() {
+        assert_eq!(
+            unfilled_status("there is no prepared Bevy build yet"),
+            "Created without the prepared Bevy build (there is no prepared Bevy build yet), so \
+             its first build compiles Bevy."
+        );
+    }
+
+    #[test]
+    fn the_status_line_names_the_share_of_the_prepared_build_copied() {
+        assert_eq!(
+            super::copying_status(42),
+            "Copying the prepared Bevy build, 42%"
+        );
     }
 }

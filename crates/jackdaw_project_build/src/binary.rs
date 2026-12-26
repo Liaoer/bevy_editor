@@ -70,7 +70,7 @@ fn background_jobs_env() -> usize {
 
 /// Apply `load` to a cargo invocation. Call after
 /// [`detach_from_host_build`], which clears inherited cargo variables.
-fn apply_load(command: &mut Command, load: BuildLoad) {
+pub(crate) fn apply_load(command: &mut Command, load: BuildLoad) {
     if load == BuildLoad::Foreground {
         return;
     }
@@ -89,7 +89,7 @@ fn apply_load(command: &mut Command, load: BuildLoad) {
     }
 }
 
-/// Where the editor builds a project's game binary, which is never the
+/// Where the editor puts a project's game binary, which is never the
 /// project's own `target/`.
 pub fn game_target_dir(jackdaw_dir: &Path) -> PathBuf {
     jackdaw_dir.join("target/game")
@@ -116,14 +116,14 @@ fn inherited_game_target() -> io::Result<Option<PathBuf>> {
 /// Build a project's game binary and extract its type schema.
 ///
 /// `jackdaw_dir` is the project's `.jackdaw/`, where the schema is persisted for
-/// the editor's watcher and where the build's own artifacts land. It builds
-/// against the user's own manifest, lockfile and toolchain, but into
-/// [`game_target_dir`] rather than the project's `target/`: the editor builds
-/// the plain package with optimised dependencies
-/// while a developer's own build carries the features and profile their game
-/// needs, and the two must not overwrite each other's binary. It travels as a
-/// flag rather than as `CARGO_TARGET_DIR`, which `detach_from_host_build` strips
-/// along with the rest of the editor's own build environment.
+/// the editor's watcher. It builds against the user's own manifest, lockfile and
+/// toolchain. The game binary lands in [`game_target_dir`], and compiled
+/// dependencies go to the build directory the developer's own cargo uses for
+/// the project, so each side reuses what the other compiled and neither
+/// replaces the other's binary. With a cargo older than 1.91 everything builds
+/// in [`game_target_dir`]. Both travel as flags rather than variables, which
+/// `detach_from_host_build` strips along with the rest of the editor's own
+/// build environment.
 pub fn build_project_binary(
     spec: &ShimSpec,
     jackdaw_dir: &Path,
@@ -158,10 +158,11 @@ pub fn build_project_binary_cancellable(
     let target_dir = game_target_dir(jackdaw_dir);
     let root = jackdaw_dir.parent().unwrap_or(&spec.project_root);
     let manifest = ProjectManifest::read_checked(root).map_err(io::Error::other)?;
-    let (inherited_target, build_dir) = if manifest.native_pie {
+    let (inherited_target, native_cache) = if manifest.native_pie {
         let target = inherited_game_target()?;
         let cache = crate::project_manifest::native_pie_build_directory(root, &manifest)
             .map_err(io::Error::other)?;
+        let cache = cache.filter(|_| manifest.share_cargo_cache && target.is_none());
         (target, cache)
     } else {
         (None, None)
@@ -172,7 +173,21 @@ pub fn build_project_binary_cancellable(
         spec.project_root.display(),
         inherited_target.as_deref().unwrap_or(&target_dir).display()
     )));
-
+    let build_dir = (!manifest.native_pie)
+        .then(|| crate::shared_build::shared_build_dir(&spec.project_root))
+        .flatten();
+    if !manifest.native_pie {
+        match &build_dir {
+            Some(build_dir) => report(BuildEvent::Log(format!(
+                "compiled dependencies are shared with the project's own builds in {build_dir}"
+            ))),
+            None => report(BuildEvent::Log(
+                "compiled dependencies are not shared with the project's own builds, which needs \
+             cargo 1.91 or newer"
+                    .to_string(),
+            )),
+        }
+    }
     // A build on Bevy's main branch hands the game its own Bevy commit; a
     // lockfile at another commit would build a game whose types are not
     // the editor's.
@@ -192,6 +207,7 @@ pub fn build_project_binary_cancellable(
     let mut command = game_build_command(
         spec,
         &target_dir,
+        build_dir.as_deref(),
         load,
         inherited_target.is_some(),
         &manifest,
@@ -200,7 +216,7 @@ pub fn build_project_binary_cancellable(
         &mut command,
         &manifest,
         inherited_target.is_some(),
-        build_dir.as_deref(),
+        native_cache.as_deref(),
         report,
     );
     let binary = compile_binary(
@@ -211,6 +227,30 @@ pub fn build_project_binary_cancellable(
         report,
         || no_binary_message(spec),
     )?;
+
+    let library_dirs = game_library_dirs(
+        &binary,
+        native_cache
+            .as_deref()
+            .or(effective_build_dir(&spec.project_root, build_dir.as_deref()).as_deref()),
+        project_target_libdir(&spec.project_root).as_deref(),
+    );
+    if let Err(error) = record_library_dirs(&binary, &library_dirs) {
+        report(BuildEvent::Log(format!(
+            "warning: could not record where the game finds its shared libraries: {error}"
+        )));
+    }
+
+    if let Some(build_dir) = &build_dir {
+        report_intermediates_cleanup(
+            crate::shared_build::clean_unshared_intermediates(
+                &spec.project_root,
+                jackdaw_dir,
+                build_dir,
+            ),
+            report,
+        );
+    }
 
     // Ask the freshly built game for its types: a throwaway run that prints and
     // exits. A failure here is not fatal, and the editor keeps its prior schema.
@@ -254,7 +294,12 @@ pub(super) fn compile_binary(
     let mut child = command.spawn()?;
 
     let stdout = child.stdout.take().expect("piped stdout");
-    let stderr = StderrCapture::take(&mut child);
+    let (lock_send, lock_waits) = mpsc::channel();
+    let stderr = StderrCapture::watched(&mut child, move |line| {
+        if let Some(wait) = build_lock_wait(line) {
+            let _ = lock_send.send(wait);
+        }
+    });
     let lines = lines_on_a_thread(stdout);
     let mut done = 0u32;
     let mut log = String::new();
@@ -268,6 +313,9 @@ pub(super) fn compile_binary(
                 std::io::ErrorKind::Interrupted,
                 "build cancelled",
             )));
+        }
+        while let Ok(line) = lock_waits.try_recv() {
+            report(BuildEvent::WaitingForBuildLock(line));
         }
         match lines.recv_timeout(CANCEL_POLL) {
             Ok(line) => {
@@ -311,20 +359,75 @@ pub(super) fn compile_binary(
 const GAME_DEPENDENCY_OPT_LEVEL: &str = "profile.dev.package.\"*\".opt-level=2";
 const GAME_DEPENDENCY_DEBUG: &str = "profile.dev.package.\"*\".debug=\"line-tables-only\"";
 
-/// The profile overrides a game's build takes. Config on the command line outranks
-/// the manifest and every config file, so each override stands aside for a project
-/// that says anything about it, wherever cargo would read that from. A project that
-/// chose a dev optimisation of its own gets neither: line tables are only the right
-/// trade on code built optimised. A dev debug setting, in a profile file or
-/// `CARGO_PROFILE_DEV_DEBUG`, is a choice about debug info too.
-fn game_dependency_profile(project_root: &Path) -> Vec<&'static str> {
-    let cargo_home = std::env::var_os("CARGO_HOME")
-        .map(std::path::PathBuf::from)
+/// A dev profile setting for every dependency of a game, which a game build
+/// passes to cargo when the project sets none of its own.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DependencyProfileSetting {
+    /// `opt-level = 2`.
+    OptLevel,
+    /// `debug = "line-tables-only"`.
+    LineTablesOnly,
+}
+
+impl DependencyProfileSetting {
+    /// The setting as a `--config` value.
+    fn config_arg(self) -> &'static str {
+        match self {
+            Self::OptLevel => GAME_DEPENDENCY_OPT_LEVEL,
+            Self::LineTablesOnly => GAME_DEPENDENCY_DEBUG,
+        }
+    }
+
+    /// The key under `[profile.dev.package."*"]`.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::OptLevel => "opt-level",
+            Self::LineTablesOnly => "debug",
+        }
+    }
+
+    /// The value under [`Self::key`].
+    pub fn value(self) -> toml_edit::Value {
+        match self {
+            Self::OptLevel => 2.into(),
+            Self::LineTablesOnly => "line-tables-only".into(),
+        }
+    }
+}
+
+/// The manifest cargo reads `project_root`'s profiles from: the workspace
+/// root's, or the project's own.
+pub fn profile_manifest(project_root: &Path) -> PathBuf {
+    project_root
+        .ancestors()
+        .map(|dir| dir.join("Cargo.toml"))
+        .filter(|manifest| manifest.is_file())
+        .find(|manifest| read_toml(manifest).is_some_and(|toml| toml.get("workspace").is_some()))
+        .unwrap_or_else(|| project_root.join("Cargo.toml"))
+}
+
+/// Cargo's home folder, which holds the user's own cargo config.
+pub(crate) fn cargo_home() -> Option<PathBuf> {
+    std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
         .or_else(|| {
             std::env::var_os("HOME")
                 .or_else(|| std::env::var_os("USERPROFILE"))
-                .map(|home| std::path::PathBuf::from(home).join(".cargo"))
-        });
+                .map(|home| PathBuf::from(home).join(".cargo"))
+        })
+}
+
+/// The dependency profile settings a game build of `project_root` passes on
+/// the command line. Config on the command line outranks the manifest and every
+/// config file, so each setting stands aside for a project that says anything
+/// about it, wherever cargo would read that from. A project that chose a dev
+/// optimization of its own gets neither: line tables are only the right trade
+/// on code built optimized. A dev debug setting, in a profile file or
+/// `CARGO_PROFILE_DEV_DEBUG`, is a choice about debug info too. A dependency
+/// built under a command-line setting is not reused by a build that reads the
+/// same setting from the manifest.
+pub fn missing_dependency_profile(project_root: &Path) -> Vec<DependencyProfileSetting> {
+    let cargo_home = cargo_home();
     let env_opt_level = std::env::var_os("CARGO_PROFILE_DEV_OPT_LEVEL").is_some();
     let env_debug = std::env::var_os("CARGO_PROFILE_DEV_DEBUG").is_some();
     dependency_profile_for(
@@ -348,7 +451,7 @@ fn dependency_profile_for(
     project_root: &Path,
     cargo_home: Option<&Path>,
     env: DevProfileEnv,
-) -> Vec<&'static str> {
+) -> Vec<DependencyProfileSetting> {
     let files = profile_files(project_root, cargo_home);
     let dev_profiles: Vec<toml::Value> = files
         .iter()
@@ -371,39 +474,42 @@ fn dependency_profile_for(
     if chose_optimisation {
         return Vec::new();
     }
-    let mut settings = vec![GAME_DEPENDENCY_OPT_LEVEL];
+    let mut settings = vec![DependencyProfileSetting::OptLevel];
     let chose_debug = env.debug
         || dependencies_set("debug")
         || dev_profiles.iter().any(|dev| dev.get("debug").is_some());
     if !chose_debug {
-        settings.push(GAME_DEPENDENCY_DEBUG);
+        settings.push(DependencyProfileSetting::LineTablesOnly);
     }
     settings
 }
 
 /// Where cargo reads a dev profile from for `project_root`: the manifest it takes
-/// profiles from, the config files of the project's folder and every parent, and
-/// the one in cargo's home.
-fn profile_files(project_root: &Path, cargo_home: Option<&Path>) -> Vec<std::path::PathBuf> {
-    let root_manifest = project_root
-        .ancestors()
-        .map(|dir| dir.join("Cargo.toml"))
-        .filter(|manifest| manifest.is_file())
-        .find(|manifest| read_toml(manifest).is_some_and(|toml| toml.get("workspace").is_some()))
-        .unwrap_or_else(|| project_root.join("Cargo.toml"));
-    let mut files = vec![root_manifest];
-    let config_dirs = project_root
-        .ancestors()
-        .map(|dir| dir.join(".cargo"))
-        .chain(cargo_home.map(Path::to_path_buf));
-    for dir in config_dirs {
-        files.push(dir.join("config.toml"));
-        files.push(dir.join("config"));
-    }
+/// profiles from, then [`config_files`].
+fn profile_files(project_root: &Path, cargo_home: Option<&Path>) -> Vec<PathBuf> {
+    let mut files = vec![profile_manifest(project_root)];
+    files.extend(config_files(project_root, cargo_home));
     files
 }
 
-fn read_toml(file: &Path) -> Option<toml::Value> {
+/// The config files cargo reads for a build run in `project_root`, nearest
+/// first: those of the project's folder and every parent, then the one in
+/// cargo's home. A folder holding both `config` and `config.toml` is read
+/// from `config`, as cargo does.
+pub(crate) fn config_files(project_root: &Path, cargo_home: Option<&Path>) -> Vec<PathBuf> {
+    project_root
+        .ancestors()
+        .map(|dir| dir.join(".cargo"))
+        .chain(cargo_home.map(Path::to_path_buf))
+        .filter_map(|dir| {
+            [dir.join("config"), dir.join("config.toml")]
+                .into_iter()
+                .find(|file| file.is_file())
+        })
+        .collect()
+}
+
+pub(crate) fn read_toml(file: &Path) -> Option<toml::Value> {
     toml::from_str(&std::fs::read_to_string(file).ok()?).ok()
 }
 
@@ -412,12 +518,14 @@ fn read_toml(file: &Path) -> Option<toml::Value> {
 fn game_build_command(
     spec: &ShimSpec,
     target_dir: &Path,
+    build_dir: Option<&str>,
     load: BuildLoad,
     inherit_target: bool,
     manifest: &ProjectManifest,
 ) -> Command {
-    let profile = game_dependency_profile(&spec.project_root);
-    let mut command = game_build_command_with(spec, target_dir, load, &profile, inherit_target);
+    let profile = missing_dependency_profile(&spec.project_root);
+    let mut command =
+        game_build_command_with(spec, target_dir, build_dir, load, &profile, inherit_target);
     if manifest.native_pie {
         command.arg("--locked");
         manifest.apply_native_pie_features(&mut command);
@@ -452,8 +560,9 @@ fn configure_game_cache(
 fn game_build_command_with(
     spec: &ShimSpec,
     target_dir: &Path,
+    build_dir: Option<&str>,
     load: BuildLoad,
-    profile: &[&str],
+    profile: &[DependencyProfileSetting],
     inherit_target: bool,
 ) -> Command {
     let mut command = user_toolchain_command("cargo");
@@ -461,8 +570,13 @@ fn game_build_command_with(
     if !inherit_target {
         command.arg("--target-dir").arg(target_dir);
     }
+    if let Some(build_dir) = build_dir {
+        command
+            .arg("--config")
+            .arg(crate::shared_build::build_dir_config(build_dir));
+    }
     for setting in profile {
-        command.arg("--config").arg(setting);
+        command.arg("--config").arg(setting.config_arg());
     }
     command
         // Plain `json`, not `json-render-diagnostics`: that variant renders
@@ -478,6 +592,65 @@ fn game_build_command_with(
     detach_host_build_vars(&mut command, inherit_target);
     apply_load(&mut command, load);
     command
+}
+
+/// Report what [`crate::shared_build::clean_unshared_intermediates`] did.
+fn report_intermediates_cleanup(
+    cleanup: crate::shared_build::IntermediatesCleanup,
+    report: &mut dyn FnMut(BuildEvent),
+) {
+    match cleanup {
+        crate::shared_build::IntermediatesCleanup::Removed(dirs) => {
+            for dir in dirs {
+                report(BuildEvent::Log(format!(
+                    "removed unused build files in {}",
+                    dir.display()
+                )));
+            }
+        }
+        crate::shared_build::IntermediatesCleanup::Left(reason) => {
+            report(BuildEvent::Log(format!(
+                "left the game's earlier build files in place: {reason}"
+            )));
+        }
+        crate::shared_build::IntermediatesCleanup::Failed(error) => {
+            report(BuildEvent::Log(format!(
+                "warning: could not remove unused build files: {error}"
+            )));
+        }
+        crate::shared_build::IntermediatesCleanup::Done
+        | crate::shared_build::IntermediatesCleanup::Busy => {}
+    }
+}
+
+/// `line` without terminal escape sequences.
+fn without_escapes(line: &str) -> String {
+    let mut plain = String::with_capacity(line.len());
+    let mut characters = line.chars();
+    while let Some(character) = characters.next() {
+        if character != '\u{1b}' {
+            plain.push(character);
+            continue;
+        }
+        if characters.next() == Some('[') {
+            for code in characters.by_ref() {
+                if ('\u{40}'..='\u{7e}').contains(&code) {
+                    break;
+                }
+            }
+        }
+    }
+    plain
+}
+
+/// cargo's line, without color, when it says it waits for another cargo build
+/// of the same project to release the build or artifact directory.
+fn build_lock_wait(line: &str) -> Option<String> {
+    let plain = without_escapes(line);
+    let trimmed = plain.trim();
+    let waits = trimmed.starts_with("Blocking waiting for file lock on build directory")
+        || trimmed.starts_with("Blocking waiting for file lock on artifact directory");
+    waits.then(|| trimmed.to_string())
 }
 
 /// What a failed build reports: rustc's diagnostics, then cargo's own stderr.
@@ -689,7 +862,7 @@ fn extractor_command(binary: &Path, spec: &ShimSpec, project_crates: &[String]) 
 
 /// Each line `stdout` gives, read on a thread of its own so the reader can stop
 /// waiting on it.
-fn lines_on_a_thread(stdout: impl Read + Send + 'static) -> mpsc::Receiver<String> {
+pub(crate) fn lines_on_a_thread(stdout: impl Read + Send + 'static) -> mpsc::Receiver<String> {
     let (send, lines) = mpsc::channel();
     std::thread::spawn(move || {
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
@@ -885,16 +1058,239 @@ fn is_host_build_var(name: &str) -> bool {
 pub fn prepare_game_command(command: &mut Command, binary: &Path) {
     jackdaw_env::without_console_window(command);
     detach_from_host_build(command);
-    apply_dynamic_library_path(command, binary);
+    put_game_libraries_first(command, binary);
 }
 
-/// `inherited` with `first` ahead of it.
-fn search_path_after(first: PathBuf, inherited: Option<OsString>) -> Option<OsString> {
-    let mut paths = vec![first];
-    if let Some(inherited) = &inherited {
-        paths.extend(std::env::split_paths(inherited));
+/// Where Play and `jd run` run a copy of the built game from.
+pub fn game_run_dir(jackdaw_dir: &Path) -> PathBuf {
+    jackdaw_dir.join("run")
+}
+
+/// A command that runs the built game at `binary` from a copy in
+/// [`game_run_dir`], prepared as [`prepare_game_command`] does, so a rebuild
+/// can replace `binary` while the game runs. The libraries beside `binary`
+/// stay on the search path. When the copy cannot be made, `binary` itself
+/// runs.
+pub fn game_command(binary: &Path, jackdaw_dir: &Path) -> Command {
+    let program = match launch_copy(binary, &game_run_dir(jackdaw_dir)) {
+        Ok(copy) => copy,
+        Err(error) => {
+            tracing::warn!(
+                "running {} in place, since it could not be copied: {error}",
+                binary.display()
+            );
+            binary.to_path_buf()
+        }
+    };
+    let mut command = Command::new(program);
+    prepare_game_command(&mut command, binary);
+    command
+}
+
+/// A copy of `binary` in `dir`, made only when the copy there is missing or
+/// differs from `binary` in size or modification time. The copy takes
+/// `binary`'s modification time, and replaces an earlier one by rename, which
+/// leaves a copy that is still running untouched.
+fn launch_copy(binary: &Path, dir: &Path) -> std::io::Result<PathBuf> {
+    let name = binary.file_name().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} names no file", binary.display()),
+        )
+    })?;
+    let copy = dir.join(name);
+    let source = std::fs::metadata(binary)?;
+    let modified = source.modified()?;
+    if let Ok(existing) = std::fs::metadata(&copy)
+        && existing.len() == source.len()
+        && existing.modified().is_ok_and(|time| time == modified)
+    {
+        return Ok(copy);
     }
-    std::env::join_paths(paths).ok()
+    std::fs::create_dir_all(dir)?;
+    let mut staging_name = OsString::from(".");
+    staging_name.push(name);
+    staging_name.push(format!(".{}", std::process::id()));
+    let staging = dir.join(staging_name);
+    let staged = std::fs::copy(binary, &staging).and_then(|_| {
+        std::fs::File::options()
+            .write(true)
+            .open(&staging)?
+            .set_modified(modified)?;
+        std::fs::rename(&staging, &copy)
+    });
+    if let Err(error) = staged {
+        let _ = std::fs::remove_file(&staging);
+        return Err(error);
+    }
+    Ok(copy)
+}
+
+/// `inherited` with `first` ahead of it. Without `inherited`, `defaults`
+/// follow, standing in for the loader's own defaults that setting the
+/// variable replaces. An entry the variable cannot hold is left out and
+/// logged.
+fn search_path_after(
+    first: Vec<PathBuf>,
+    inherited: Option<OsString>,
+    defaults: Vec<PathBuf>,
+) -> Option<OsString> {
+    let mut paths = first;
+    match &inherited {
+        Some(inherited) => paths.extend(std::env::split_paths(inherited)),
+        None => paths.extend(defaults),
+    }
+    let kept: Vec<PathBuf> = paths
+        .into_iter()
+        .filter(|path| {
+            let joinable = std::env::join_paths([path]).is_ok();
+            if !joinable {
+                tracing::warn!(
+                    "left {} off the library search path, which cannot hold it",
+                    path.display()
+                );
+            }
+            joinable
+        })
+        .collect();
+    std::env::join_paths(kept).ok()
+}
+
+/// The folders the loader searches by default that setting
+/// [`dynamic_library_path_var`] replaces, as `cargo run` adds them back.
+fn loader_defaults() -> Vec<PathBuf> {
+    if !cfg!(target_os = "macos") {
+        return Vec::new();
+    }
+    let mut defaults = Vec::new();
+    if let Some(home) = std::env::var_os("HOME") {
+        defaults.push(PathBuf::from(home).join("lib"));
+    }
+    defaults.push(PathBuf::from("/usr/local/lib"));
+    defaults.push(PathBuf::from("/usr/lib"));
+    defaults
+}
+
+/// The file beside a built game that lists the folders it loads shared
+/// libraries from.
+const LIBRARY_DIRS_FILE: &str = ".jackdaw-library-dirs";
+
+/// The folders a game built at `binary` loads shared libraries from, in the
+/// order `cargo run` searches them: the binary's folder, its `deps`, the
+/// same profile's `deps` in `build_dir`, and the toolchain's `target_libdir`.
+fn game_library_dirs(
+    binary: &Path,
+    build_dir: Option<&Path>,
+    target_libdir: Option<&Path>,
+) -> Vec<PathBuf> {
+    let Some(dir) = binary.parent() else {
+        return Vec::new();
+    };
+    let mut candidates = vec![dir.to_path_buf(), dir.join("deps")];
+    if let Some(build_dir) = build_dir
+        && let Some(profile) = dir.file_name()
+    {
+        candidates.push(build_dir.join(profile).join("deps"));
+    }
+    if let Some(target_libdir) = target_libdir {
+        candidates.push(target_libdir.to_path_buf());
+    }
+    let mut dirs = Vec::new();
+    for candidate in candidates {
+        if !dirs.contains(&candidate) {
+            dirs.push(candidate);
+        }
+    }
+    dirs
+}
+
+/// The build directory cargo used, for `configured` as the game build gave
+/// it. A path set with one of cargo's templates is asked of cargo.
+fn effective_build_dir(project_root: &Path, configured: Option<&str>) -> Option<PathBuf> {
+    let configured = configured?;
+    if configured.contains('{') {
+        return crate::shared_build::cargo_build_directory(project_root, configured)
+            .map(PathBuf::from);
+    }
+    Some(PathBuf::from(configured))
+}
+
+/// The library folder of the toolchain that builds `project_root`, where its
+/// standard library sits.
+fn project_target_libdir(project_root: &Path) -> Option<PathBuf> {
+    let mut command = user_toolchain_command("rustc");
+    command
+        .args(["--print", "target-libdir"])
+        .current_dir(project_root);
+    detach_from_host_build(&mut command);
+    let output = command.output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(output.stdout).ok()?;
+    let dir = text.trim();
+    (!dir.is_empty()).then(|| PathBuf::from(dir))
+}
+
+/// Write `dirs` beside `binary`, one per line, for the commands that later
+/// run it. A folder the file cannot hold is left out and logged.
+fn record_library_dirs(binary: &Path, dirs: &[PathBuf]) -> std::io::Result<()> {
+    let mut contents = Vec::new();
+    for dir in dirs {
+        match library_dir_line(dir) {
+            Some(line) => {
+                contents.extend_from_slice(&line);
+                contents.push(b'\n');
+            }
+            None => tracing::warn!(
+                "left {} out of the game's library folders, since its path cannot be recorded",
+                dir.display()
+            ),
+        }
+    }
+    std::fs::write(binary.with_file_name(LIBRARY_DIRS_FILE), contents)
+}
+
+/// `dir` as one line of [`LIBRARY_DIRS_FILE`], or `None` when it holds a
+/// line break.
+#[cfg(unix)]
+fn library_dir_line(dir: &Path) -> Option<Vec<u8>> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let bytes = dir.as_os_str().as_bytes();
+    (!bytes.contains(&b'\n')).then(|| bytes.to_vec())
+}
+
+/// `dir` as one line of [`LIBRARY_DIRS_FILE`], or `None` when it holds a
+/// line break or is not Unicode.
+#[cfg(not(unix))]
+fn library_dir_line(dir: &Path) -> Option<Vec<u8>> {
+    let text = dir.to_str()?;
+    (!text.contains('\n')).then(|| text.as_bytes().to_vec())
+}
+
+/// The folders [`record_library_dirs`] wrote beside `binary`.
+fn recorded_library_dirs(binary: &Path) -> Option<Vec<PathBuf>> {
+    let contents = std::fs::read(binary.with_file_name(LIBRARY_DIRS_FILE)).ok()?;
+    let dirs: Vec<PathBuf> = contents
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+        .filter_map(library_dir_from_line)
+        .collect();
+    (!dirs.is_empty()).then_some(dirs)
+}
+
+/// The folder one line of [`LIBRARY_DIRS_FILE`] names.
+#[cfg(unix)]
+fn library_dir_from_line(line: &[u8]) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt as _;
+    Some(PathBuf::from(OsStr::from_bytes(line)))
+}
+
+/// The folder one line of [`LIBRARY_DIRS_FILE`] names.
+#[cfg(not(unix))]
+fn library_dir_from_line(line: &[u8]) -> Option<PathBuf> {
+    let line = std::str::from_utf8(line).ok()?;
+    Some(PathBuf::from(line.trim_end_matches('\r')))
 }
 
 /// The environment variable holding the dynamic library search path.
@@ -908,21 +1304,34 @@ fn dynamic_library_path_var() -> &'static str {
     }
 }
 
-/// Put the directory holding `binary` on the dynamic library search path for
-/// `command`.
+/// Put the folders a game built at `binary` loads shared libraries from at
+/// the front of the dynamic library search path for `command`, as `cargo run`
+/// does, keeping the value the command already sets, or else the inherited
+/// one. Call it again after setting a game's own environment.
 ///
-/// `cargo run` does this before launching a binary, and a game built with
-/// `bevy/dynamic_linking` does not start without it: cargo places the bevy
-/// dylib beside the executable, and only Windows searches there by default.
-fn apply_dynamic_library_path(command: &mut Command, binary: &Path) {
-    let Some(dir) = binary.parent() else {
-        return;
-    };
-    if !dir.is_dir() {
+/// A game built with `bevy/dynamic_linking` does not start without them: it
+/// needs the Bevy library from the build's `deps` and the toolchain's
+/// standard library.
+pub fn put_game_libraries_first(command: &mut Command, binary: &Path) {
+    if !binary.parent().is_some_and(Path::is_dir) {
         return;
     }
+    let dirs =
+        recorded_library_dirs(binary).unwrap_or_else(|| game_library_dirs(binary, None, None));
     let variable = dynamic_library_path_var();
-    if let Some(joined) = search_path_after(dir.to_path_buf(), inherited_search_path(variable)) {
+    let current = match command.get_envs().find(|(key, _)| *key == variable) {
+        Some((_, value)) => value.map(OsStr::to_os_string),
+        None => inherited_search_path(variable),
+    };
+    let already_first = current.as_ref().is_some_and(|current| {
+        std::env::split_paths(current)
+            .collect::<Vec<_>>()
+            .starts_with(&dirs)
+    });
+    if already_first {
+        return;
+    }
+    if let Some(joined) = search_path_after(dirs, current, loader_defaults()) {
         command.env(variable, joined);
     }
 }
@@ -1107,13 +1516,98 @@ mod tests {
     #[test]
     fn a_games_own_libraries_come_before_the_inherited_ones() {
         let inherited = std::env::join_paths([Path::new("/usr/lib")]).unwrap();
-        let joined = search_path_after(PathBuf::from("/game/debug"), Some(inherited)).unwrap();
+        let defaults = vec![PathBuf::from("/usr/local/lib")];
+        let joined = search_path_after(
+            vec![PathBuf::from("/game/debug")],
+            Some(inherited),
+            defaults.clone(),
+        )
+        .unwrap();
         assert_eq!(
             std::env::split_paths(&joined).collect::<Vec<_>>(),
             [PathBuf::from("/game/debug"), PathBuf::from("/usr/lib")]
         );
-        let alone = search_path_after(PathBuf::from("/game/debug"), None).unwrap();
+        let alone =
+            search_path_after(vec![PathBuf::from("/game/debug")], None, Vec::new()).unwrap();
         assert_eq!(alone, OsString::from("/game/debug"));
+        let with_defaults =
+            search_path_after(vec![PathBuf::from("/game/debug")], None, defaults).unwrap();
+        assert_eq!(
+            std::env::split_paths(&with_defaults).collect::<Vec<_>>(),
+            [
+                PathBuf::from("/game/debug"),
+                PathBuf::from("/usr/local/lib")
+            ]
+        );
+    }
+
+    #[test]
+    fn a_game_finds_its_libraries_in_the_shared_build_dir_and_the_projects_toolchain() {
+        let binary = Path::new("/game/.jackdaw/target/game/debug/game");
+        let toolchain = Path::new("/rustup/toolchains/1.92-x86_64/lib/rustlib/x86_64/lib");
+        assert_eq!(
+            game_library_dirs(binary, Some(Path::new("/game/target")), Some(toolchain)),
+            [
+                PathBuf::from("/game/.jackdaw/target/game/debug"),
+                PathBuf::from("/game/.jackdaw/target/game/debug/deps"),
+                PathBuf::from("/game/target/debug/deps"),
+                toolchain.to_path_buf(),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_game_built_without_a_shared_build_dir_lists_each_folder_once() {
+        let binary = Path::new("/game/.jackdaw/target/game/debug/game");
+        let expected = [
+            PathBuf::from("/game/.jackdaw/target/game/debug"),
+            PathBuf::from("/game/.jackdaw/target/game/debug/deps"),
+        ];
+        assert_eq!(game_library_dirs(binary, None, None), expected);
+        assert_eq!(
+            game_library_dirs(binary, Some(Path::new("/game/.jackdaw/target/game")), None),
+            expected
+        );
+    }
+
+    #[test]
+    fn a_plain_build_dir_is_taken_as_it_is() {
+        assert_eq!(
+            effective_build_dir(Path::new("/game"), Some("/game/target")),
+            Some(PathBuf::from("/game/target"))
+        );
+        assert_eq!(effective_build_dir(Path::new("/game"), None), None);
+    }
+
+    #[test]
+    fn play_searches_the_folders_the_build_recorded() {
+        let project = tempfile::tempdir().unwrap();
+        let jackdaw_dir = project.path().join(".jackdaw");
+        let built_dir = game_target_dir(&jackdaw_dir).join("debug");
+        std::fs::create_dir_all(&built_dir).unwrap();
+        let built = built_dir.join("game");
+        std::fs::write(&built, "binary").unwrap();
+        let shared = project.path().join("target/debug/deps");
+        let toolchain = project.path().join("toolchain/lib");
+        let dirs = game_library_dirs(
+            &built,
+            Some(&project.path().join("target")),
+            Some(&toolchain),
+        );
+        record_library_dirs(&built, &dirs).unwrap();
+
+        let command = game_command(&built, &jackdaw_dir);
+
+        let library_path = command
+            .get_envs()
+            .find(|(key, _)| *key == dynamic_library_path_var())
+            .and_then(|(_, value)| value)
+            .expect("the library path is set");
+        let searched: Vec<PathBuf> = std::env::split_paths(library_path).collect();
+        assert_eq!(
+            &searched[..4],
+            [built_dir.clone(), built_dir.join("deps"), shared, toolchain]
+        );
     }
 
     #[test]
@@ -1228,6 +1722,7 @@ mod tests {
         let command = game_build_command(
             &spec,
             Path::new("/target"),
+            None,
             BuildLoad::Foreground,
             false,
             &ProjectManifest::default(),
@@ -1266,8 +1761,14 @@ mod tests {
                 share_cargo_cache: share,
                 ..Default::default()
             };
-            let mut command =
-                game_build_command(&spec, &target, BuildLoad::Foreground, managed, &manifest);
+            let mut command = game_build_command(
+                &spec,
+                &target,
+                None,
+                BuildLoad::Foreground,
+                managed,
+                &manifest,
+            );
             configure_game_cache(
                 &mut command,
                 &manifest,
@@ -1336,7 +1837,14 @@ mod tests {
             extension_type: None,
         };
         let manifest = ProjectManifest::read_checked(root).unwrap();
-        let mut play = game_build_command(&spec, &target, BuildLoad::Foreground, false, &manifest);
+        let mut play = game_build_command(
+            &spec,
+            &target,
+            None,
+            BuildLoad::Foreground,
+            false,
+            &manifest,
+        );
         configure_game_cache(&mut play, &manifest, false, Some(&cache), &mut |_| {});
         let output = play.args(["--offline", "-j1"]).output().unwrap();
         assert!(
@@ -1384,6 +1892,7 @@ mod tests {
             let command = game_build_command(
                 &spec,
                 &target,
+                None,
                 BuildLoad::Foreground,
                 inherit_target,
                 &manifest,
@@ -1429,6 +1938,7 @@ mod tests {
         game_build_command_with(
             &spec,
             Path::new("/target"),
+            None,
             BuildLoad::Foreground,
             &profile,
             false,
@@ -1453,7 +1963,10 @@ mod tests {
         let project = project_with_manifest(PLAIN);
         assert_eq!(
             dependency_profile_for(project.path(), None, NO_ENV),
-            vec![GAME_DEPENDENCY_OPT_LEVEL, GAME_DEPENDENCY_DEBUG]
+            vec![
+                DependencyProfileSetting::OptLevel,
+                DependencyProfileSetting::LineTablesOnly
+            ]
         );
         let args = build_args(project.path());
         for setting in [GAME_DEPENDENCY_OPT_LEVEL, GAME_DEPENDENCY_DEBUG] {
@@ -1525,7 +2038,7 @@ mod tests {
                     ..NO_ENV
                 }
             ),
-            vec![GAME_DEPENDENCY_OPT_LEVEL],
+            vec![DependencyProfileSetting::OptLevel],
             "the debug environment variable"
         );
 
@@ -1550,7 +2063,7 @@ mod tests {
         ));
         assert_eq!(
             dependency_profile_for(project.path(), None, NO_ENV),
-            vec![GAME_DEPENDENCY_OPT_LEVEL]
+            vec![DependencyProfileSetting::OptLevel]
         );
     }
 
@@ -1559,7 +2072,7 @@ mod tests {
         let project = project_with_manifest(&format!("{PLAIN}[profile.dev]\ndebug = 0\n"));
         assert_eq!(
             dependency_profile_for(project.path(), None, NO_ENV),
-            vec![GAME_DEPENDENCY_OPT_LEVEL]
+            vec![DependencyProfileSetting::OptLevel]
         );
     }
 
@@ -1830,5 +2343,377 @@ mod tests {
 
         let other = r#"{"reason":"compiler-artifact","package_id":"path+file:///w/tool#0.1.0","executable":"/w/target/debug/tool"}"#;
         assert_eq!(executable_for_package(other, "my-game"), None);
+    }
+
+    #[test]
+    fn a_shared_build_dir_reaches_cargo_as_config_and_is_absent_otherwise() {
+        let spec = ShimSpec {
+            package_name: "game".to_string(),
+            crate_name: "game".to_string(),
+            project_root: PathBuf::from("/game"),
+            extension_type: None,
+        };
+        let args = |build_dir: Option<&str>| -> Vec<String> {
+            game_build_command_with(
+                &spec,
+                Path::new("/game/.jackdaw/target/game"),
+                build_dir,
+                BuildLoad::Foreground,
+                &[],
+                false,
+            )
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect()
+        };
+
+        let shared = args(Some(r"C:\game\target"));
+        let position = shared
+            .iter()
+            .position(|arg| arg.starts_with("build.build-dir="))
+            .expect("the build directory is set");
+        assert_eq!(shared[position - 1], "--config");
+        assert_eq!(shared[position], r#"build.build-dir="C:\\game\\target""#);
+        assert!(shared.iter().any(|arg| arg == "--target-dir"));
+
+        let alone = args(None);
+        assert!(!alone.iter().any(|arg| arg.contains("build-dir")));
+        assert!(alone.iter().any(|arg| arg == "--target-dir"));
+    }
+
+    #[test]
+    fn only_a_wait_on_the_projects_own_build_lock_is_reported() {
+        let waiting = "Blocking waiting for file lock on build directory";
+        assert_eq!(
+            build_lock_wait(&format!("    {waiting}")).as_deref(),
+            Some(waiting)
+        );
+        assert!(
+            build_lock_wait("    Blocking waiting for file lock on artifact directory").is_some()
+        );
+        assert!(build_lock_wait("    Blocking waiting for file lock on package cache").is_none());
+        assert!(build_lock_wait("   Compiling game v0.1.0").is_none());
+    }
+
+    #[test]
+    fn a_colored_wait_is_still_reported_without_its_color() {
+        let colored =
+            "\u{1b}[1m\u{1b}[36m    Blocking\u{1b}[0m waiting for file lock on build directory";
+        assert_eq!(
+            build_lock_wait(colored).as_deref(),
+            Some("Blocking waiting for file lock on build directory")
+        );
+    }
+
+    #[test]
+    fn the_editors_own_build_dir_does_not_reach_the_project() {
+        assert!(is_host_build_var("CARGO_BUILD_BUILD_DIR"));
+    }
+
+    fn set_modified(path: &Path, time: std::time::SystemTime) {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+    }
+
+    #[test]
+    fn the_game_is_copied_only_when_the_build_changed_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let built = dir.path().join("debug/game");
+        std::fs::create_dir_all(built.parent().unwrap()).unwrap();
+        std::fs::write(&built, "first").unwrap();
+        let play = dir.path().join("play");
+
+        let copy = launch_copy(&built, &play).unwrap();
+        assert_eq!(copy, play.join("game"));
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), "first");
+        let built_time = std::fs::metadata(&built).unwrap().modified().unwrap();
+        assert_eq!(
+            std::fs::metadata(&copy).unwrap().modified().unwrap(),
+            built_time
+        );
+
+        std::fs::write(&copy, "marks").unwrap();
+        set_modified(&copy, built_time);
+        launch_copy(&built, &play).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&copy).unwrap(),
+            "marks",
+            "an unchanged build is not copied again"
+        );
+
+        std::fs::write(&built, "rebuilt with more").unwrap();
+        launch_copy(&built, &play).unwrap();
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), "rebuilt with more");
+
+        std::fs::write(&built, "same size here...").unwrap();
+        set_modified(&built, built_time + Duration::from_secs(60));
+        launch_copy(&built, &play).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&copy).unwrap(),
+            "same size here...",
+            "a newer build of the same size is copied"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(&play)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(leftovers, [OsString::from("game")]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_running_copy_survives_the_next_copy() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let built = dir.path().join("game");
+        std::fs::write(&built, "#!/bin/sh\nsleep 5\n").unwrap();
+        std::fs::set_permissions(&built, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let play = dir.path().join("play");
+        let copy = launch_copy(&built, &play).unwrap();
+        let mut running = Command::new(&copy).spawn().unwrap();
+
+        std::fs::write(&built, "#!/bin/sh\nexit 0\n").unwrap();
+        let replaced = launch_copy(&built, &play);
+
+        let _ = running.kill();
+        let _ = running.wait();
+        assert_eq!(replaced.unwrap(), copy);
+        assert_eq!(
+            std::fs::read_to_string(&copy).unwrap(),
+            "#!/bin/sh\nexit 0\n"
+        );
+    }
+
+    #[test]
+    fn play_runs_a_copy_and_keeps_the_built_folder_on_the_library_path() {
+        let project = tempfile::tempdir().unwrap();
+        let jackdaw_dir = project.path().join(".jackdaw");
+        let built_dir = game_target_dir(&jackdaw_dir).join("debug");
+        std::fs::create_dir_all(&built_dir).unwrap();
+        let built = built_dir.join("game");
+        std::fs::write(&built, "binary").unwrap();
+
+        let command = game_command(&built, &jackdaw_dir);
+
+        assert_eq!(
+            Path::new(command.get_program()),
+            game_run_dir(&jackdaw_dir).join("game")
+        );
+        let library_path = command
+            .get_envs()
+            .find(|(key, _)| *key == dynamic_library_path_var())
+            .and_then(|(_, value)| value)
+            .expect("the library path is set");
+        assert_eq!(
+            std::env::split_paths(library_path).next().as_deref(),
+            Some(built_dir.as_path())
+        );
+    }
+
+    fn library_path_of(command: &Command) -> Vec<PathBuf> {
+        let value = command
+            .get_envs()
+            .find(|(key, _)| *key == dynamic_library_path_var())
+            .and_then(|(_, value)| value)
+            .expect("the library path is set");
+        std::env::split_paths(value).collect()
+    }
+
+    #[test]
+    fn a_games_libraries_stay_ahead_of_a_library_path_the_run_sets() {
+        let project = tempfile::tempdir().unwrap();
+        let jackdaw_dir = project.path().join(".jackdaw");
+        let built_dir = game_target_dir(&jackdaw_dir).join("debug");
+        std::fs::create_dir_all(&built_dir).unwrap();
+        let built = built_dir.join("game");
+        std::fs::write(&built, "binary").unwrap();
+        let dirs = game_library_dirs(&built, Some(&project.path().join("target")), None);
+        record_library_dirs(&built, &dirs).unwrap();
+
+        let mut command = game_command(&built, &jackdaw_dir);
+        command.env(dynamic_library_path_var(), "/user/lib");
+        put_game_libraries_first(&mut command, &built);
+
+        let mut expected = dirs.clone();
+        expected.push(PathBuf::from("/user/lib"));
+        assert_eq!(library_path_of(&command), expected);
+
+        put_game_libraries_first(&mut command, &built);
+        assert_eq!(
+            library_path_of(&command),
+            expected,
+            "applied twice, listed once"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_entry_the_search_path_cannot_hold_is_left_out_alone() {
+        let joined = search_path_after(
+            vec![
+                PathBuf::from("/game/debug"),
+                PathBuf::from("/odd:name/deps"),
+            ],
+            Some(OsString::from("/usr/lib")),
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(joined, OsString::from("/game/debug:/usr/lib"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_whose_path_is_not_unicode_is_still_recorded() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let root = tempfile::tempdir().unwrap();
+        let odd = root.path().join(OsStr::from_bytes(b"game-\xff"));
+        let built_dir = odd.join("debug");
+        std::fs::create_dir_all(&built_dir).unwrap();
+        let built = built_dir.join("game");
+        let broken = root.path().join("line\nbreak");
+        let dirs = vec![built_dir.clone(), broken, built_dir.join("deps")];
+
+        record_library_dirs(&built, &dirs).unwrap();
+
+        assert_eq!(
+            recorded_library_dirs(&built),
+            Some(vec![built_dir.clone(), built_dir.join("deps")])
+        );
+    }
+
+    #[test]
+    fn a_game_that_cannot_be_copied_runs_in_place() {
+        let project = tempfile::tempdir().unwrap();
+        let missing = project.path().join("nothing-built");
+        let command = game_command(&missing, &project.path().join(".jackdaw"));
+        assert_eq!(Path::new(command.get_program()), missing);
+    }
+
+    /// A crate with no dependencies whose manifest carries the dependency
+    /// profile, as a new project's does. Its own config names its build
+    /// directory, which outranks any the user's cargo config sets.
+    fn shared_fixture(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("jackdaw-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+                 [workspace]\n\n[profile.dev.package.\"*\"]\nopt-level = 2\n\
+                 debug = \"line-tables-only\"\n\n[dependencies]\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::create_dir_all(root.join(".cargo")).unwrap();
+        std::fs::write(
+            root.join(".cargo/config.toml"),
+            "[build]\nbuild-dir = \"target\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join(".jackdaw")).unwrap();
+        root
+    }
+
+    /// Whether the cargo that builds `root` takes `build.build-dir`, saying
+    /// so when it does not.
+    #[expect(clippy::print_stderr, reason = "a skipped test says why in its output")]
+    fn cargo_shares_build_dirs(root: &Path) -> bool {
+        let supported = crate::shared_build::supports_build_dir(
+            crate::shared_build::project_cargo_version(root),
+        );
+        if !supported {
+            eprintln!("skipped: the installed cargo is older than 1.91 and has no build.build-dir");
+        }
+        supported
+    }
+
+    fn spec_for(root: &Path, name: &str) -> ShimSpec {
+        ShimSpec {
+            package_name: name.to_string(),
+            crate_name: name.replace('-', "_"),
+            project_root: root.to_path_buf(),
+            extension_type: None,
+        }
+    }
+
+    /// Run a plain `cargo build` in `root`, as a developer does, and return
+    /// whether each unit it produced was already built.
+    fn developer_build(root: &Path) -> Vec<bool> {
+        let mut command = user_toolchain_command("cargo");
+        command
+            .args(["build", "--message-format=json"])
+            .current_dir(root)
+            .stderr(Stdio::null());
+        detach_from_host_build(&mut command);
+        command.env_remove("CARGO_BUILD_BUILD_DIR");
+        let output = command.output().unwrap();
+        assert!(output.status.success());
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|value| value["reason"] == "compiler-artifact")
+            .map(|value| value["fresh"] == true)
+            .collect()
+    }
+
+    #[test]
+    fn a_developer_build_after_the_editors_compiles_nothing() {
+        let root = shared_fixture("shared-editor-first");
+        if !cargo_shares_build_dirs(&root) {
+            return;
+        }
+        let spec = spec_for(&root, "shared-editor-first");
+
+        let build = build_project_binary(&spec, &root.join(".jackdaw"), &mut |_| {}).unwrap();
+
+        assert!(
+            build
+                .binary
+                .starts_with(game_target_dir(&root.join(".jackdaw")))
+        );
+        assert!(
+            root.join("target/debug").is_dir(),
+            "the editor's build put its intermediate files in the project's target"
+        );
+        let fresh = developer_build(&root);
+        assert!(
+            !fresh.is_empty() && fresh.iter().all(|fresh| *fresh),
+            "{fresh:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_editor_build_after_the_developers_compiles_nothing() {
+        let root = shared_fixture("shared-developer-first");
+        if !cargo_shares_build_dirs(&root) {
+            return;
+        }
+        let spec = spec_for(&root, "shared-developer-first");
+        assert!(developer_build(&root).iter().any(|fresh| !fresh));
+
+        let mut compiled = Vec::new();
+        build_project_binary(&spec, &root.join(".jackdaw"), &mut |event| {
+            if let BuildEvent::Compiled {
+                crate_name, fresh, ..
+            } = event
+            {
+                compiled.push((crate_name, fresh));
+            }
+        })
+        .unwrap();
+
+        assert!(!compiled.is_empty());
+        assert!(
+            compiled.iter().all(|(_, fresh)| *fresh),
+            "every unit is reused: {compiled:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

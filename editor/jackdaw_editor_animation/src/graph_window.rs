@@ -156,7 +156,13 @@ pub fn animation_graph_window_content() -> impl Bundle {
         bevy::ui_widgets::ScrollArea,
         children![
             (GraphToolbar, strip_node()),
-            (GraphParameterStrip, strip_node()),
+            (
+                GraphParameterStrip,
+                Node {
+                    align_items: AlignItems::FlexEnd,
+                    ..strip_node()
+                },
+            ),
             (GraphStateStrip, strip_node()),
             (crate::pose_editor::Inspector, strip_node()),
             (
