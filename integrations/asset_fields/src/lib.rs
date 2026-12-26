@@ -1,4 +1,8 @@
-use bevy::{prelude::*, ui_widgets::observe};
+use bevy::{
+    feathers::controls::FeathersScrollbar,
+    prelude::*,
+    ui_widgets::{ControlOrientation, observe},
+};
 use jackdaw_extension::{
     document::{SceneFilePath, write_atomic},
     prelude::*,
@@ -155,7 +159,16 @@ pub fn panel<T: AssetForm>(ui: &mut ChildSpawner) {
             ))
             .id();
         let parent = row.target_entity();
-        match row.world_mut().spawn_scene(jackdaw_feathers::scroll::scrollbar(body)) {
+        match row.world_mut().spawn_scene(bsn! {
+            @FeathersScrollbar {
+                @target: {body},
+                @orientation: {ControlOrientation::Vertical},
+            }
+            Node {
+                width: px(jackdaw_feathers::tokens::SCROLLBAR_WIDTH),
+                flex_shrink: 0.0,
+            }
+        }) {
             Ok(mut bar) => {
                 bar.insert(ChildOf(parent));
             }
@@ -249,8 +262,7 @@ fn render<T: AssetForm>(
                             text_edit(
                                 TextEditProps::default()
                                     .with_label(key.clone())
-                                    .with_default_value(value)
-                                    .allow_empty(),
+                                    .with_default_value(value),
                             ),
                             Input::<T>(Some(key), PhantomData),
                         ));
