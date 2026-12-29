@@ -725,6 +725,11 @@ fn a_changed_definition_reaches_every_brush_sharing_the_material() {
     let mut game = game_with_assets(&tmp.path().join("assets"), text, "");
 
     set_roughness(&mut app, &material, 0.8);
+    // Several inspector updates can land before a single Play sync.
+    for _ in 0..3 {
+        app.world_mut()
+            .write_message(AssetEvent::<StandardMaterial>::Modified { id: material.id() });
+    }
     let sends = collect_material_changes(app.world_mut(), std::slice::from_ref(&key));
     assert_eq!(asset_messages(&sends), 1, "{sends:?}");
     take_in_game(&mut game, sends);

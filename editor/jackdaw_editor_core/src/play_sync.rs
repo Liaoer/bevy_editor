@@ -565,23 +565,33 @@ pub fn collect_material_changes(
     world: &mut World,
     keys: &[InstanceKey],
 ) -> Vec<(InstanceKey, ControlEvent)> {
-    if !world.contains_resource::<DocumentSync>() {
+    // Most Play frames have no new material messages. Avoid taking DocumentSync
+    // out of the world and touching every connected game in that case.
+    let Some(sync) = world.get_resource::<DocumentSync>() else {
+        return Vec::new();
+    };
+    let Some(messages) = world.get_resource::<Messages<AssetEvent<StandardMaterial>>>() else {
+        return Vec::new();
+    };
+    if sync.material_events.is_empty(messages) {
         return Vec::new();
     }
     let changed: Vec<UntypedAssetId> =
         world.resource_scope(|world, mut sync: Mut<DocumentSync>| {
-            let Some(messages) = world.get_resource::<Messages<AssetEvent<StandardMaterial>>>()
-            else {
-                return Vec::new();
-            };
+            let messages = world.resource::<Messages<AssetEvent<StandardMaterial>>>();
+            // Keep first-seen order. Serialization reads the final value in Assets.
+            let mut seen = HashSet::new();
             sync.material_events
                 .read(messages)
                 .filter_map(|event| match event {
-                    AssetEvent::Modified { id } => Some(id.untyped()),
+                    AssetEvent::Modified { id } if seen.insert(*id) => Some(id.untyped()),
                     _ => None,
                 })
                 .collect()
         });
+    if changed.is_empty() {
+        return Vec::new();
+    }
     let paths = world.get_resource::<jackdaw_bsn::BsnAssetPaths>();
     let mut files: Vec<AssetFile> = Vec::new();
     let mut runtime: Vec<UntypedAssetId> = Vec::new();
@@ -595,19 +605,22 @@ pub fn collect_material_changes(
                 });
             }
             Some(_) => {}
-            None if runtime.contains(&id) => {}
             None => runtime.push(id),
         }
     }
     files.sort_by(|a, b| a.path.cmp(&b.path));
     files.dedup_by(|a, b| a.path == b.path);
     let mut sends = Vec::new();
-    for key in keys {
-        if let Some(event) = asset_files_missing_from(world, key, &files) {
-            sends.push((key.clone(), event));
+    if !files.is_empty() {
+        for key in keys {
+            if let Some(event) = asset_files_missing_from(world, key, &files) {
+                sends.push((key.clone(), event));
+            }
         }
     }
-    sends.extend(session_material_changes(world, keys, runtime));
+    if !runtime.is_empty() {
+        sends.extend(session_material_changes(world, keys, runtime));
+    }
     sends
 }
 

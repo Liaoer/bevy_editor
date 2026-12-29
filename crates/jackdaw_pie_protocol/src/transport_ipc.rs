@@ -101,10 +101,29 @@ impl PieTransport for IpcChannelTransport {
     }
 
     fn drain_received(&mut self) -> Vec<(PieChannel, Vec<u8>)> {
+        self.drain_received_batch(usize::MAX, usize::MAX)
+    }
+
+    fn peer_gone(&self) -> bool {
+        self.hung_up
+    }
+}
+
+impl IpcChannelTransport {
+    /// Leave any further messages queued, in wire order. The last complete
+    /// message may exceed the byte budget so even a large frame can progress.
+    pub fn drain_received_batch(
+        &mut self,
+        max_messages: usize,
+        mut remaining_bytes: usize,
+    ) -> Vec<(PieChannel, Vec<u8>)> {
         let mut out = Vec::new();
-        loop {
+        while out.len() < max_messages && remaining_bytes > 0 {
             match self.rx.try_recv() {
-                Ok(frame) => out.push((frame.channel, frame.bytes)),
+                Ok(frame) => {
+                    remaining_bytes = remaining_bytes.saturating_sub(frame.bytes.len());
+                    out.push((frame.channel, frame.bytes));
+                }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::IpcError(IpcError::Disconnected)) => {
                     self.hung_up = true;
@@ -117,10 +136,6 @@ impl PieTransport for IpcChannelTransport {
             }
         }
         out
-    }
-
-    fn peer_gone(&self) -> bool {
-        self.hung_up
     }
 }
 
@@ -265,6 +280,42 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "got {received}");
             received += editor.drain_received().len();
         }
+    }
+
+    #[test]
+    fn bounded_batches_keep_scene_messages_in_order_between_large_frames() {
+        let (server, name) = serve().unwrap();
+        let child = std::thread::spawn(move || {
+            let mut game = connect(&name).unwrap();
+            for index in 0..12u8 {
+                game.send(PieChannel::Frames, &[index; 1024]);
+                game.send(PieChannel::Reliable, &[index]);
+            }
+            game
+        });
+        let mut editor = server.accept().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let mut received = 0;
+        while received < 24 {
+            assert!(std::time::Instant::now() < deadline);
+            let batch = if received < 12 {
+                editor.drain_received_batch(8, 1)
+            } else {
+                editor.drain_received_batch(1, usize::MAX)
+            };
+            assert!(batch.len() <= 1);
+            for (channel, bytes) in batch {
+                let index = received / 2;
+                if received % 2 == 0 {
+                    assert_eq!((channel, bytes), (PieChannel::Frames, vec![index; 1024]));
+                } else {
+                    assert_eq!((channel, bytes), (PieChannel::Reliable, vec![index]));
+                }
+                received += 1;
+            }
+            std::thread::yield_now();
+        }
+        child.join().unwrap();
     }
 
     #[test]

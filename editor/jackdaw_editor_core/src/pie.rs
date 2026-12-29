@@ -28,11 +28,11 @@ use bevy::tasks::{AsyncComputeTaskPool, Task, futures_lite::future};
 use jackdaw_api::pie::PlayState;
 use jackdaw_api::prelude::*;
 use jackdaw_api_internal::keymap::PresetInput;
+#[cfg(test)]
+use jackdaw_pie_protocol::PieTransport;
 use jackdaw_pie_protocol::event::{from_bytes, to_bytes};
 use jackdaw_pie_protocol::manifest::RunConfig;
-use jackdaw_pie_protocol::{
-    ControlEvent, IpcChannelTransport, PieChannel, PieTransport, StateEvent, serve,
-};
+use jackdaw_pie_protocol::{ControlEvent, IpcChannelTransport, PieChannel, StateEvent, serve};
 
 use crate::core_extension::CoreExtensionInputContext;
 use crate::ext_build::BuildProgress;
@@ -2612,7 +2612,10 @@ pub fn drain_game_events(world: &mut World) {
             let ChildStage::Live { transport, .. } = stage else {
                 continue;
             };
-            let frames = transport.drain_received();
+            // A continuous HD stream can keep the pipe readable indefinitely.
+            // Yield between batches so we answer RequestScene and poll other
+            // children even when the focused game sends faster than we read.
+            let frames = transport.drain_received_batch(256, 8 * 1024 * 1024);
             if frames.is_empty() {
                 continue;
             }
