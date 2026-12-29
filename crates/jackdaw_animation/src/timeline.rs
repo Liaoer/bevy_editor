@@ -347,7 +347,27 @@ fn spawn_authored_clip(
         &toolbar_state(Some(clip_entity), Some(clip), choices, settings, false),
         icon_font,
     );
+    let selected = settings
+        .selected_track
+        .0
+        .filter(|&track| {
+            rows.iter()
+                .any(|row| row.kind == crate::sheet::RowKind::Track(track))
+        })
+        .and_then(|entity| {
+            contents
+                .tracks
+                .get(entity)
+                .ok()
+                .map(|(track, children)| (entity, track, children))
+        });
     let layout = SheetLayout {
+        bezier: selected
+            .filter(|(_, track, _)| {
+                *settings.view == TimelineView::Curves
+                    && track.interpolation == crate::clip::Interpolation::Bezier
+            })
+            .map(|(entity, track, _)| (entity, track.bezier)),
         clip: clip_entity,
         duration: clip.duration.max(0.01),
         zoom: settings.zoom.0,
@@ -357,11 +377,9 @@ fn spawn_authored_clip(
     };
     let body = spawn_body_row(commands, panel);
     crate::sheet::spawn_track_column(commands, body, rows, layout, settings.selected_track.0);
-    let series = settings
-        .selected_track
-        .0
-        .and_then(|track| contents.tracks.get(track).ok())
-        .map(|(_, children)| contents.series_of_track(children))
+    let series = selected
+        .filter(|_| layout.view == TimelineView::Curves)
+        .map(|(_, _, children)| contents.series_of_track(children))
         .unwrap_or_default();
     crate::sheet::spawn_sheet(commands, body, rows, layout, &series);
     crate::sheet::spawn_footer(commands, panel, *settings.view, settings.zoom.0);
@@ -458,6 +476,7 @@ fn spawn_imported_clip(
         rate: settings.snap.rate,
         view: TimelineView::Dopesheet,
         read_only: true,
+        bezier: None,
     };
     let body = spawn_body_row(commands, panel);
     crate::sheet::spawn_track_column(commands, body, &rows, layout, None);

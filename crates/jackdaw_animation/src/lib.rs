@@ -11,6 +11,9 @@
 
 use bevy::prelude::*;
 
+pub mod bezier;
+mod bezier_editor;
+pub use bezier_editor::spawn as spawn_bezier_editor;
 pub mod blend_graph;
 pub mod clip;
 pub mod commands;
@@ -84,6 +87,7 @@ impl Plugin for AnimationPlugin {
             .add_message::<AnimationPause>()
             .add_message::<AnimationStop>()
             .add_message::<AnimationSeek>()
+            .add_plugins(bezier_editor::plugin)
             .add_message::<KeyframeRetimed>()
             .add_message::<KeyframesMarqueeSelected>()
             .register_type::<Clip>()

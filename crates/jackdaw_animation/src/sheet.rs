@@ -336,6 +336,9 @@ pub fn spawn_track_column(
         ))
         .id();
 
+    if let Some((track, points)) = layout.bezier {
+        crate::bezier_editor::spawn(commands, column, track, points);
+    }
     commands.spawn((
         Node {
             height: Val::Px(RULER_HEIGHT),
@@ -514,6 +517,8 @@ pub struct SheetLayout {
     pub view: TimelineView,
     /// Whether the keys may be moved.
     pub read_only: bool,
+    /// Only present for a selected Bezier track on the active authored clip.
+    pub bezier: Option<(Entity, Vec4)>,
 }
 
 /// Marker on the sheet's scrolling viewport.
@@ -886,7 +891,39 @@ fn spawn_curves(
         ))
         .id();
 
-    let Some((low, high)) = value_range(series) else {
+    // The component series of one track share key times. Invert the cubic
+    // once per sample and use Bevy's quaternion interpolator for rotations.
+    let warp = layout
+        .bezier
+        .zip(series.first())
+        .map(|((_, points), (_, keys))| crate::bezier::Timing::for_keys(points, keys));
+    let times = (0..=CURVE_SAMPLES)
+        .map(|step| {
+            let t = layout.duration * step as f32 / CURVE_SAMPLES as f32;
+            warp.as_ref().map_or(t, |map| map(t))
+        })
+        .collect::<Vec<_>>();
+    let rotations = if warp.is_some()
+        && let [("x", x), ("y", y), ("z", z), ("w", w)] = series
+    {
+        let keys = x
+            .iter()
+            .zip(y)
+            .zip(z)
+            .zip(w)
+            .map(|(((&(time, a), &(_, b)), &(_, c)), &(_, d))| (time, Quat::from_xyzw(a, b, c, d)));
+        bevy::animation::animation_curves::BlendableKeyframeCurve::new(keys)
+            .ok()
+            .map(|curve| {
+                times
+                    .iter()
+                    .map(|&t| curve.sample_clamped(t).to_array())
+                    .collect::<Vec<_>>()
+            })
+    } else {
+        None
+    };
+    let Some((low, high)) = value_range(series, rotations.as_deref().unwrap_or_default()) else {
         commands.spawn((
             Text::new("Choose a track to see its curve.".to_string()),
             TextColor(tokens::TEXT_SECONDARY),
@@ -907,12 +944,13 @@ fn spawn_curves(
     let percent_down_from_the_top =
         |value: f32| (1.0 - (value - low) / span).clamp(0.0, 1.0) * 100.0;
 
-    for (axis, samples) in series {
+    for (channel, (axis, samples)) in series.iter().enumerate() {
         let color = axis_color(axis);
         let mut previous: Option<f32> = None;
-        for step in 0..=CURVE_SAMPLES {
-            let time = layout.duration * step as f32 / CURVE_SAMPLES as f32;
-            let value = sample_at(samples, time);
+        for (step, &time) in times.iter().enumerate() {
+            let value = rotations
+                .as_ref()
+                .map_or_else(|| sample_at(samples, time), |values| values[step][channel]);
             let at = percent_down_from_the_top(value);
             if let Some(from) = previous {
                 let top = at.min(from);
@@ -958,7 +996,10 @@ fn spawn_curves(
 
 /// The lowest and highest value across every component, padded so a flat
 /// curve still has a band to sit in the middle of.
-fn value_range(series: &[(&'static str, Vec<(f32, f32)>)]) -> Option<(f32, f32)> {
+fn value_range(
+    series: &[(&'static str, Vec<(f32, f32)>)],
+    rotations: &[[f32; 4]],
+) -> Option<(f32, f32)> {
     let mut low = f32::INFINITY;
     let mut high = f32::NEG_INFINITY;
     for (_, samples) in series {
@@ -966,6 +1007,11 @@ fn value_range(series: &[(&'static str, Vec<(f32, f32)>)]) -> Option<(f32, f32)>
             low = low.min(*value);
             high = high.max(*value);
         }
+    }
+    // Quaternion components can reach their extrema between the keyframes.
+    for &value in rotations.iter().flatten() {
+        low = low.min(value);
+        high = high.max(value);
     }
     if !low.is_finite() || !high.is_finite() {
         return None;
@@ -1230,9 +1276,47 @@ mod tests {
     }
 
     #[test]
+    fn bezier_rotation_plot_leaves_room_for_interior_extrema() {
+        for sign in [1.0, -1.0] {
+            let a = (Quat::from_rotation_x((-80.0_f32).to_radians()) * sign).to_array();
+            let b = (Quat::from_rotation_x(80.0_f32.to_radians()) * sign).to_array();
+            let series = ["x", "y", "z", "w"]
+                .into_iter()
+                .enumerate()
+                .map(|(i, axis)| (axis, vec![(0.0, a[i]), (1.0, b[i])]))
+                .collect::<Vec<_>>();
+            let mut world = World::new();
+            let body = world.spawn_empty().id();
+            let layout = SheetLayout {
+                clip: body,
+                duration: 1.0,
+                zoom: 1.0,
+                rate: 30.0,
+                view: TimelineView::Curves,
+                read_only: false,
+                bezier: Some((body, AnimationTrack::default().bezier)),
+            };
+            spawn_curves(&mut world.commands(), body, layout, &series);
+            world.flush();
+            let mut segments = 0;
+            for (node, color) in world.query::<(&Node, &BackgroundColor)>().iter(&world) {
+                if color.0 == axis_color("w") && node.width == Val::Px(2.0) {
+                    let Val::Percent(top) = node.top else {
+                        panic!("missing plot ordinate")
+                    };
+                    // Halfway through the shortest arc, w reaches +1 or -1.
+                    assert!(top > 0.0 && top < 100.0, "clipped w at {top}%");
+                    segments += 1;
+                }
+            }
+            assert_eq!(segments, CURVE_SAMPLES);
+        }
+    }
+
+    #[test]
     fn a_flat_series_still_gets_a_band_to_sit_in() {
         let series = vec![("x", vec![(0.0, 1.0), (1.0, 1.0)])];
-        let (low, high) = value_range(&series).expect("a range");
+        let (low, high) = value_range(&series, &[]).expect("a range");
         assert!(low < 1.0 && high > 1.0, "{low}..{high}");
     }
 

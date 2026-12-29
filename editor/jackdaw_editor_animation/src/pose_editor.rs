@@ -12,6 +12,7 @@ use jackdaw_feathers::{
     text_edit::{TextEditCommitEvent, TextEditProps, text_edit},
 };
 use jackdaw_node_graph::*;
+mod bezier;
 
 #[derive(Component)]
 pub(super) struct Inspector;
@@ -116,6 +117,8 @@ pub(crate) fn pose_edit(
         "back" => close(w),
         "copy" => copy(w),
         "paste" => paste(w),
+        "bezier" => bezier::insert(w),
+        "remove_bezier" => bezier::remove(w),
         "assign" => {
             if let Some(state) = state
                 && let Some(graph) = graph
@@ -771,9 +774,7 @@ fn blend_pad(w: &mut World, host: Entity, g: &PoseGraph, n: &PoseNode) {
     let PoseNodeKind::Blend2d(ps) = &n.kind else {
         return;
     };
-    let (Some(PoseNodeKind::Float(x)), Some(PoseNodeKind::Float(y))) =
-        (source(g, n.id, "x"), source(g, n.id, "y"))
-    else {
+    let (Some(x), Some(y)) = (bezier::axis(g, n.id, "x"), bezier::axis(g, n.id, "y")) else {
         return;
     };
     let points: Vec<_> = ps
@@ -866,7 +867,9 @@ fn action(w: &mut World, parent: Entity, label: &str, act: &str, arg: Option<(&s
     ));
 }
 pub(super) fn sync(w: &mut World) {
-    let Some(host) = w.query_filtered::<Entity, With<Inspector>>().iter(w).next() else {
+    // Adding Children moves an inspector to another archetype. Keep a stable
+    // host when two graph views coexist so a drag survives the next update.
+    let Some(host) = w.query_filtered::<Entity, With<Inspector>>().iter(w).min() else {
         if w.resource::<LivePreview>().active.is_some() {
             return_preview(w);
         }
@@ -970,11 +973,20 @@ pub(super) fn sync(w: &mut World) {
     }
     if let Some(n) = chosen.and_then(|i| g.nodes.iter().find(|n| n.id == i)) {
         match &n.kind {
+            PoseNodeKind::Extension(x) if x.kind == crate::pose_curve::KIND => {
+                bezier::inspect(w, host, &g, n.id, x);
+            }
             PoseNodeKind::Extension(x) => field(w, host, n.id, "Settings", &x.settings),
             PoseNodeKind::Clip(c) => {
                 field(w, host, n.id, "Clip", &format!("{}#{}", c.source, c.clip))
             }
-            PoseNodeKind::Float(v) => field(w, host, n.id, "Parameter", v),
+            PoseNodeKind::Float(v) => {
+                field(w, host, n.id, "Parameter", v);
+                if g.links.iter().any(|link| link.from == n.id) {
+                    bezier::runtime_note(w, host);
+                    action(w, host, "Add Bezier", "bezier", None);
+                }
+            }
             PoseNodeKind::Subgraph(v) => field(w, host, n.id, "Graph", v),
             PoseNodeKind::Override { subtree } => {
                 field(w, host, n.id, "Bone subtree", subtree);
@@ -1029,6 +1041,7 @@ pub(super) fn sync(w: &mut World) {
     ws.properties = Some(key);
 }
 pub(super) fn plugin(app: &mut App) {
+    bezier::install(app);
     app.init_resource::<Workspace>()
         .init_resource::<LivePreview>()
         .init_resource::<Clipboard>()

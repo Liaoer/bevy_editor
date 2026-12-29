@@ -322,6 +322,145 @@ fn an_event_lands_on_the_clip_and_undoes() {
 }
 
 #[test]
+fn bezier_drag_edits_the_track_and_undo_restores_its_handles() {
+    use bevy::{
+        camera::RenderTarget,
+        picking::{
+            events::Pointer,
+            pointer::{Location, PointerAction, PointerId, PointerInput},
+        },
+        window::{PrimaryWindow, WindowRef},
+    };
+    use jackdaw_animation::{Interpolation, SelectedTrack, timeline_panel};
+    let mut app = editor_on_the_test_project();
+    entity_with_a_clip(&mut app);
+    let track = app
+        .world_mut()
+        .query_filtered::<Entity, With<AnimationTrack>>()
+        .single(app.world())
+        .expect("one track");
+    call(
+        &mut app,
+        "clip.track.interpolation",
+        &[("track", track.into()), ("mode", "bezier".into())],
+    );
+    app.update();
+    app.update();
+    let current = app.world().get::<AnimationTrack>(track).expect("track");
+    assert_eq!(current.interpolation, Interpolation::Bezier);
+    let before = current.bezier;
+    app.world_mut().spawn(timeline_panel());
+    app.world_mut().resource_mut::<SelectedTrack>().0 = Some(track);
+    call(&mut app, "clip.view", &[("mode", "curves".into())]);
+    app.update();
+    app.update();
+    let handle = app
+        .world_mut()
+        .query::<(Entity, &Name)>()
+        .iter(app.world())
+        .find_map(|(e, n)| (n.as_str() == "Bezier outgoing handle").then_some(e))
+        .expect("outgoing control");
+    let window = app
+        .world_mut()
+        .query_filtered::<Entity, With<PrimaryWindow>>()
+        .single(app.world())
+        .expect("window");
+    let location = Location {
+        target: RenderTarget::Window(WindowRef::Primary)
+            .normalize(Some(window))
+            .unwrap(),
+        position: Vec2::ZERO,
+    };
+    let pointer = Pointer::new(PointerId::Touch(42), location.clone());
+    let distance = Vec2::new(-24., -30.);
+    let initial_left = app.world().get::<Node>(handle).unwrap().left;
+    app.world_mut().trigger(PointerDrag {
+        entity: handle,
+        pointer: pointer.clone(),
+        button: PointerButton::Primary,
+        delta: distance,
+        distance,
+    });
+    app.update();
+    let preview = app.world().get::<Node>(handle).unwrap().left;
+    assert_ne!(preview, initial_left);
+    // A canceled pointer has no hovered handle to receive a targeted event.
+    app.world_mut().write_message(PointerInput::new(
+        PointerId::Touch(7),
+        location.clone(),
+        PointerAction::Cancel,
+    ));
+    app.update();
+    assert_eq!(app.world().get::<Node>(handle).unwrap().left, preview);
+    app.world_mut().write_message(PointerInput::new(
+        pointer.id,
+        location.clone(),
+        PointerAction::Cancel,
+    ));
+    app.update();
+    assert_eq!(app.world().get::<Node>(handle).unwrap().left, initial_left);
+    app.world_mut().trigger(PointerDragEnd {
+        entity: handle,
+        pointer,
+        button: PointerButton::Primary,
+        distance,
+    });
+    app.update();
+    assert_eq!(
+        app.world().get::<AnimationTrack>(track).unwrap().bezier,
+        before
+    );
+    let pointer = Pointer::new(PointerId::Mouse, location);
+    app.world_mut().trigger(PointerDrag {
+        entity: handle,
+        pointer: pointer.clone(),
+        button: PointerButton::Primary,
+        delta: distance,
+        distance,
+    });
+    app.update();
+    assert_eq!(
+        app.world().get::<AnimationTrack>(track).unwrap().bezier,
+        before,
+        "drag only previews"
+    );
+    app.world_mut().trigger(PointerDragEnd {
+        entity: handle,
+        pointer,
+        button: PointerButton::Primary,
+        distance,
+    });
+    app.update();
+    app.update();
+    let current = app
+        .world()
+        .get::<AnimationTrack>(track)
+        .expect("edited track");
+    let after = current.bezier;
+    assert!(after.x < before.x && after.y > before.y);
+    assert_eq!(after.zw(), before.zw());
+    let mut data = serde_json::to_value(current).expect("serialize");
+    let saved: AnimationTrack = serde_json::from_value(data.clone()).expect("reload");
+    assert_eq!(saved.bezier, after);
+    data.as_object_mut().expect("object").remove("bezier");
+    let old: AnimationTrack = serde_json::from_value(data).expect("legacy track");
+    assert_eq!(old.bezier, before);
+    app.world_mut().resource_scope(
+        |world, mut history: Mut<jackdaw_commands::CommandHistory>| {
+            history.undo(world);
+        },
+    );
+    app.update();
+    let restored = app
+        .world()
+        .get::<AnimationTrack>(track)
+        .expect("restored track");
+    assert_eq!(restored.bezier, before);
+    assert_eq!(restored.interpolation, Interpolation::Bezier);
+    assert_eq!(keys_of(&mut app).len(), 1);
+}
+
+#[test]
 fn switching_a_track_off_leaves_its_keys_where_they_are() {
     let mut app = editor_on_the_test_project();
     entity_with_a_clip(&mut app);

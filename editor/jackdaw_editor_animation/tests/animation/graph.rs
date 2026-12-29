@@ -3,6 +3,7 @@
 //! parameter written in the window reaches the rig previewing it.
 
 use crate::util;
+mod bezier;
 
 use bevy::prelude::*;
 use jackdaw_animation_runtime::{
@@ -404,6 +405,29 @@ fn a_graph_held_in_the_binary_form_is_titled_without_its_extension() {
         .map(|graph| graph.title.clone())
         .expect("the graph root is titled");
     assert_eq!(title, "locomotion");
+}
+
+/// Exercise a real project's graph without writing to the project's assets.
+#[test]
+#[ignore = "set JACKDAW_GRAPH_FIXTURE to an existing .animgraph.bsn"]
+fn external_graph_round_trip() {
+    let source = std::path::PathBuf::from(std::env::var_os("JACKDAW_GRAPH_FIXTURE").unwrap());
+    let (mut app, project) = editor_in_a_fresh_project();
+    let path = "animation/locomotion.animgraph.bsn";
+    let file = project.path().join("assets").join(path);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::copy(&source, &file).unwrap();
+    call(&mut app, "animation.graph.open", &[("path", path.into())]);
+    let doc = app.world().resource::<AnimationGraphDoc>();
+    assert_eq!(doc.path.as_deref(), Some(path));
+    let expected = doc.def.clone();
+    call(&mut app, "animation.graph.save", &[]);
+    assert_eq!(saved_graph(&app, &project), expected);
+    if let Some(output) = std::env::var_os("JACKDAW_GRAPH_RESULT") {
+        use std::io::Write;
+        let mut target = std::fs::File::create_new(output).expect("new verification file");
+        target.write_all(&std::fs::read(file).unwrap()).unwrap();
+    }
 }
 
 #[test]

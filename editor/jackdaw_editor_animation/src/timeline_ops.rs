@@ -228,18 +228,46 @@ pub(crate) fn clip_track_enable(
     Some(OperatorResult::Finished)
 }
 
+/// Keep drag previews local to the widget. Reject stale drags on deleted or
+/// externally edited tracks, and write one history entry on release.
+pub(crate) fn commit_bezier_edits(
+    mut edits: MessageReader<jackdaw_animation::bezier::BezierEdited>,
+    mut commands: Commands,
+) {
+    for &edit in edits.read() {
+        commands.queue(move |world: &mut World| {
+            let Some(track) = world.get::<AnimationTrack>(edit.track) else {
+                return;
+            };
+            if track.interpolation == Interpolation::Bezier
+                && track.bezier == edit.before
+                && edit.after != edit.before
+                && edit.after.is_finite()
+            {
+                let points = edit.after.clamp(Vec4::ZERO, Vec4::ONE);
+                set_field(
+                    world,
+                    edit.track,
+                    TRACK,
+                    "bezier",
+                    serde_json::json!(points),
+                );
+            }
+        });
+    }
+}
+
 /// Say how a track reads between its keys.
 #[operator(
     id = "clip.track.interpolation",
     label = "Track Interpolation",
-    description = "Blend between a track's keys, ease along a spline through them, or hold each \
-                   until the next.",
+    description = "Blend between a track's keys, ease along a spline through them, hold each key, or edit Bezier easing in Curves.",
     allows_undo = false,
     params(
         track(Entity, doc = "The track to set. Omit to set the chosen track."),
         mode(
             String,
-            doc = "`linear`, `cubic` or `step`. Omit to move on to the next."
+            doc = "`linear`, `cubic`, `step` or `bezier`. Omit to move on to the next."
         ),
     )
 )]

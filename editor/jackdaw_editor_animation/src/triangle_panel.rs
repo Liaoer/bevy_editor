@@ -34,6 +34,38 @@ fn label(index: usize) -> String {
     }
 }
 
+use crate::pose_curve::PoseCurve;
+
+// Points stay in blend space. Only cursor display and preview drags cross
+// between that space and the raw animation parameters.
+pub(super) struct Response(Vec<(PoseCurve, PoseCurve)>);
+impl Response {
+    pub(super) fn new(curves: Vec<PoseCurve>) -> Self {
+        Self(
+            curves
+                .into_iter()
+                .map(|curve| {
+                    // Monotone Bezier easing is inverted by exchanging the two axes.
+                    let mut inverse = curve.clone();
+                    inverse.handles = curve.handles.yxwz();
+                    (curve, inverse)
+                })
+                .collect(),
+        )
+    }
+
+    pub(super) fn display(&self, input: f32) -> f32 {
+        self.0.iter().fold(input, |v, (curve, _)| curve.sample(v))
+    }
+
+    pub(super) fn input(&self, display: f32) -> f32 {
+        self.0
+            .iter()
+            .rev()
+            .fold(display, |v, (_, inverse)| inverse.sample(v))
+    }
+}
+
 #[derive(Component)]
 struct Plane {
     pose:Option<(String,u32)>,
@@ -41,6 +73,7 @@ struct Plane {
     clips: Vec<String>,
     state: String,
     axes: [String; 2],
+    response: [Response; 2],
     saved: Vec<Vec2>,
     shown: Vec<Vec2>,
     edges: Vec<[usize; 2]>,
@@ -201,12 +234,27 @@ pub(super) fn spawn(
     points: &[BlendPoint2d],
     library: Option<&str>,
 ) {
-    spawn_pad(cmd,parent,state,axes,points,library,None);
+    spawn_pad(
+        cmd,
+        parent,
+        state,
+        axes.map(|key| (key, Vec::new())),
+        points,
+        library,
+        None,
+    );
 }
 
 pub(super) fn spawn_pad(
-    cmd:&mut Commands,parent:Entity,state:&str,axes:[&String;2],points:&[BlendPoint2d],library:Option<&str>,pose:Option<(String,u32)>
-){
+    cmd: &mut Commands,
+    parent: Entity,
+    state: &str,
+    bindings: [(&String, Vec<PoseCurve>); 2],
+    points: &[BlendPoint2d],
+    library: Option<&str>,
+    pose: Option<(String, u32)>,
+) {
+    let axes = bindings.each_ref().map(|b| b.0);
     let node_inspector=pose.is_some();
     let mesh = match BlendSpace2d::from_points(points) {
         Ok(mesh) => mesh,
@@ -229,6 +277,7 @@ pub(super) fn spawn_pad(
         clips: points.iter().map(|p| p.clip.clip.clone()).collect(),
         state: state.into(),
         axes: axes.map(Clone::clone),
+        response: bindings.map(|(_, curves)| Response::new(curves)),
         saved: saved.clone(),
         shown: saved,
         edges: mesh.edges().to_vec(),
@@ -480,7 +529,12 @@ fn preview_at(pad: PadInfo<'_>, position: Vec2, scale: f32, cmd: &mut Commands) 
             .min_by(|a, b| a.0.total_cmp(&b.0))
             .map_or_else(|| p.value(pixel), |(_, point)| point);
         if p.pose.is_some() {
-            for (axis,v) in p.axes.iter().zip([value.x,value.y]){cmd.operator("animation.graph.set_param").param("name",axis.clone()).param("value",f64::from(v)).call();}
+            for (i, axis) in p.axes.iter().enumerate() {
+                cmd.operator("animation.graph.set_param")
+                    .param("name", axis.clone())
+                    .param("value", f64::from(p.response[i].input(value[i])))
+                    .call();
+            }
             return;
         }
         cmd.operator(PreviewTriangleOp::ID)
@@ -648,7 +702,10 @@ fn live(
     for (c, mut node) in &mut cursors {
         let Ok(p) = pads.get(c.0) else { continue };
         if let Some((params, ..)) = rig {
-            let xy = Vec2::new(params.float(&p.axes[0]), params.float(&p.axes[1]));
+            let xy = Vec2::new(
+                p.response[0].display(params.float(&p.axes[0])),
+                p.response[1].display(params.float(&p.axes[1])),
+            );
             place(
                 &mut node,
                 p.pixel(xy).clamp(Vec2::ZERO, p.size),

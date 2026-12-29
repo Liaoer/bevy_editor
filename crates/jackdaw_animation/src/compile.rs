@@ -272,7 +272,6 @@ fn build_curve_for_track(
     f32_keyframes: &Query<&F32Keyframe>,
     clip: &mut AnimationClip,
 ) {
-    let interpolation = track.interpolation;
     match track.property_path() {
         (TRANSFORM, TRANSLATION) => {
             let kfs = collect_vec3_keyframes(track_children, vec3_keyframes);
@@ -280,13 +279,13 @@ fn build_curve_for_track(
                 clip,
                 target_id,
                 animated_field!(Transform::translation),
-                interpolation,
+                track,
                 kfs,
             );
         }
         (TRANSFORM, ROTATION) => {
             let kfs = collect_quat_keyframes(track_children, quat_keyframes);
-            add_quat_curve(clip, target_id, interpolation, kfs);
+            add_quat_curve(clip, target_id, track, kfs);
         }
         (TRANSFORM, SCALE) => {
             let kfs = collect_vec3_keyframes(track_children, vec3_keyframes);
@@ -294,7 +293,7 @@ fn build_curve_for_track(
                 clip,
                 target_id,
                 animated_field!(Transform::scale),
-                interpolation,
+                track,
                 kfs,
             );
         }
@@ -315,7 +314,7 @@ fn add_vec3_curve<P>(
     clip: &mut AnimationClip,
     target_id: AnimationTargetId,
     property: P,
-    interpolation: Interpolation,
+    track: &AnimationTrack,
     kfs: Vec<(f32, Vec3)>,
 ) where
     P: BlendableProperty<Property = Vec3> + Clone + Send + Sync + 'static,
@@ -324,10 +323,18 @@ fn add_vec3_curve<P>(
     if kfs.is_empty() {
         return;
     }
-    match interpolation {
+    match track.interpolation {
         Interpolation::Linear => {
             if let Ok(curve) = BlendableKeyframeCurve::new(kfs) {
                 clip.add_curve_to_target(target_id, BlendableCurve::new(property, curve));
+            }
+        }
+        Interpolation::Bezier => {
+            let warp = crate::bezier::Timing::for_keys(track.bezier, &kfs);
+            if let Ok(curve) = BlendableKeyframeCurve::new(kfs) {
+                let domain = curve.domain();
+                let eased = curve.reparametrize(domain, warp);
+                clip.add_curve_to_target(target_id, BlendableCurve::new(property, eased));
             }
         }
         Interpolation::Step => {
@@ -350,7 +357,7 @@ fn add_vec3_curve<P>(
 fn add_quat_curve(
     clip: &mut AnimationClip,
     target_id: AnimationTargetId,
-    interpolation: Interpolation,
+    track: &AnimationTrack,
     kfs: Vec<(f32, Quat)>,
 ) {
     let kfs = padded(kfs);
@@ -358,10 +365,18 @@ fn add_quat_curve(
         return;
     }
     let property = animated_field!(Transform::rotation);
-    match interpolation {
+    match track.interpolation {
         Interpolation::Linear => {
             if let Ok(curve) = BlendableKeyframeCurve::new(kfs) {
                 clip.add_curve_to_target(target_id, BlendableCurve::new(property, curve));
+            }
+        }
+        Interpolation::Bezier => {
+            let warp = crate::bezier::Timing::for_keys(track.bezier, &kfs);
+            if let Ok(curve) = BlendableKeyframeCurve::new(kfs) {
+                let domain = curve.domain();
+                let eased = curve.reparametrize(domain, warp);
+                clip.add_curve_to_target(target_id, BlendableCurve::new(property, eased));
             }
         }
         Interpolation::Step => {
@@ -628,11 +643,59 @@ mod tests {
     }
 
     #[test]
+    fn bezier_warps_translation_scale_and_rotation_without_moving_the_keys() {
+        let mut clip = AnimationClip::default();
+        let target = AnimationTargetId::from_name(&Name::new("target"));
+        let track = AnimationTrack {
+            interpolation: Interpolation::Bezier,
+            bezier: Vec4::new(0., 0., 0., 1.),
+            ..default()
+        };
+        let keys = vec![(0., Vec3::ZERO), (1., Vec3::ONE), (5., Vec3::splat(3.))];
+        add_vec3_curve(
+            &mut clip,
+            target,
+            animated_field!(Transform::translation),
+            &track,
+            keys.clone(),
+        );
+        add_vec3_curve(
+            &mut clip,
+            target,
+            animated_field!(Transform::scale),
+            &track,
+            keys,
+        );
+        let q = Quat::from_rotation_y(1.0);
+        add_quat_curve(
+            &mut clip,
+            target,
+            &track,
+            vec![(1., Quat::IDENTITY), (5., -q)],
+        );
+        // At 1/8 of the second interval x(s)=s^3 gives s=1/2.
+        for (t, v) in [(1., 1.), (1.5, 2.), (5., 3.)] {
+            for sample in [
+                clip.sample_clamped(animated_field!(Transform::translation), target, t),
+                clip.sample_clamped(animated_field!(Transform::scale), target, t),
+            ] {
+                assert!(sample.unwrap().abs_diff_eq(Vec3::splat(v), 1e-5));
+            }
+        }
+        let rotation = clip
+            .sample_clamped(animated_field!(Transform::rotation), target, 1.5)
+            .unwrap();
+        assert!(rotation.is_normalized());
+        assert!(rotation.dot(Quat::from_rotation_y(0.5)).abs() > 0.99999);
+    }
+
+    #[test]
     fn every_interpolation_mode_compiles_to_a_curve() {
         for mode in [
             Interpolation::Linear,
             Interpolation::Cubic,
             Interpolation::Step,
+            Interpolation::Bezier,
         ] {
             let mut app = app_that_compiles();
             let (clip, translation) = door_with_two_tracks(&mut app);

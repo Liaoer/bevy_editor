@@ -97,6 +97,8 @@ pub enum Interpolation {
     Cubic,
     /// Hold the previous keyframe's value until the next.
     Step,
+    /// Apply the track's two cubic Bezier control points between each pair of keys.
+    Bezier,
 }
 
 impl Interpolation {
@@ -106,6 +108,7 @@ impl Interpolation {
             Self::Linear => "linear",
             Self::Cubic => "cubic",
             Self::Step => "step",
+            Self::Bezier => "bezier",
         }
     }
 
@@ -115,6 +118,7 @@ impl Interpolation {
             Self::Linear => "LIN",
             Self::Cubic => "CUB",
             Self::Step => "STP",
+            Self::Bezier => "BEZ",
         }
     }
 
@@ -124,6 +128,7 @@ impl Interpolation {
             "linear" => Some(Self::Linear),
             "cubic" => Some(Self::Cubic),
             "step" => Some(Self::Step),
+            "bezier" => Some(Self::Bezier),
             _ => None,
         }
     }
@@ -133,7 +138,8 @@ impl Interpolation {
         match self {
             Self::Linear => Self::Cubic,
             Self::Cubic => Self::Step,
-            Self::Step => Self::Linear,
+            Self::Step => Self::Bezier,
+            Self::Bezier => Self::Linear,
         }
     }
 }
@@ -148,9 +154,17 @@ pub struct AnimationTrack {
     pub component_type_path: String,
     pub field_path: String,
     pub interpolation: Interpolation,
+    /// Normalized time and progress of the outgoing and incoming handles (x1, y1, x2, y2).
+    #[serde(default = "default_bezier")]
+    #[reflect(default = "default_bezier")]
+    pub bezier: Vec4,
     /// Whether the compile step reads this track. A track switched off keeps
     /// its keys and stops driving the property.
     pub enabled: bool,
+}
+
+fn default_bezier() -> Vec4 {
+    Vec4::new(0.42, 0.0, 0.58, 1.0)
 }
 
 impl Default for AnimationTrack {
@@ -159,6 +173,7 @@ impl Default for AnimationTrack {
             component_type_path: String::new(),
             field_path: String::new(),
             interpolation: Interpolation::Linear,
+            bezier: default_bezier(),
             enabled: true,
         }
     }

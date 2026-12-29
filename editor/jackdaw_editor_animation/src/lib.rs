@@ -16,6 +16,7 @@ pub mod keyframe_ops;
 pub mod markers;
 mod overlay_edit;
 pub mod panel;
+mod pose_curve;
 mod pose_editor;
 pub mod preview;
 pub mod timeline_glue;
@@ -24,13 +25,13 @@ mod triangle_edit;
 mod triangle_panel;
 
 pub use graph_doc::AnimationGraphDoc;
-pub use pose_editor::PoseNodeId;
 pub use graph_window::{GRAPH_WINDOW_ID, animation_graph_window_content};
 pub use jackdaw_editor_core::animation_mode::{
     ANIMATION_EDITOR_EXTENSION_ID, AnimationLibrary, LibraryClip, LibraryDemand, LibraryFile,
     TIMELINE_WINDOW_ID, library,
 };
 pub use panel::{AnimationPanelState, AnimationPanelTab, animation_panel_content};
+pub use pose_editor::PoseNodeId;
 pub use preview::{AnimationPreview, PreviewMannequin};
 
 use bevy::prelude::*;
@@ -61,6 +62,7 @@ impl Plugin for AnimationEditorPlugin {
         .add_systems(
             Update,
             (
+                timeline_ops::commit_bezier_edits,
                 keyframe_ops::follow_scene_selection_to_clip,
                 keyframe_ops::sync_selected_keyframes_from_selection,
             )
